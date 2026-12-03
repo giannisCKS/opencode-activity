@@ -1,7 +1,7 @@
 #:schema .types/plugin.schema.json
 id = "inbox-pill"
 name = "Opencode Activity"
-version = "0.3.0"
+version = "0.4.0"
 contract = "1.15"
 description = "An inbox in the titlebar for the Top tabs layout (⌘L): catch up on sessions waiting on you or finished, answer their questions and permissions in place, and see what's working"
 

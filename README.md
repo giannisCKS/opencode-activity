@@ -68,7 +68,9 @@ Rows, answers and the card are labelled for screen readers.
    update, and only loads plugin changes on launch.
 3. Use the **Top tabs** layout (see [Top tabs only](#top-tabs-only)).
 
-Requires Rune with plugin contract 1.15.
+Requires a Rune build that runs JavaScript plugins (plugin contract 1.15). Newer Rune builds run
+plugins in JavaScript only, so versions 0.3.0 and earlier of this plugin, written in Luau, don't
+load in them.
 
 ## Install with an agent
 
@@ -119,10 +121,10 @@ any change to its files.
 
 | File | What it does |
 | --- | --- |
-| `init.luau` | Services, server reads (read marks, pending questions and permissions, live sessions), replies, the titlebar button, ⌘L, keyboard |
-| `model.luau` | Sorts sessions into Catch up, Working and Recent |
-| `view.luau` | The popover, the rows and the reply card |
-| `hover.luau` | When the reply card shows and hides |
-| `reply.luau` | Builds a question's answer as Rune's dock does |
+| `init.js` | Services, server reads (read marks, pending questions and permissions, live sessions), replies, the titlebar button, ⌘L, keyboard |
+| `model.js` | Sorts sessions into Catch up, Working and Recent |
+| `view.js` | The popover, the rows and the reply card |
+| `hover.js` | When the reply card shows and hides |
+| `reply.js` | Builds a question's answer as Rune's dock does |
 | `locales/en.json` | Strings |
 | `icons/` | The inbox, filter and spinner icons |
