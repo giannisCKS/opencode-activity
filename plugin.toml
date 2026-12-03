@@ -1,7 +1,7 @@
 #:schema .types/plugin.schema.json
 id = "inbox-pill"
 name = "Opencode Activity"
-version = "0.3.0"
+version = "0.4.0"
 contract = "1.15"
 description = "An inbox popover with a configurable button: catch up on sessions that need you, answer questions and permissions in place, and see what's working."
 
@@ -12,3 +12,7 @@ name = "buttonHidden"
 # Where the inbox button appears.
 [[stores]]
 name = "buttonPosition"
+
+# How many days to show in Recent (0 for all history).
+[[stores]]
+name = "recentDays"

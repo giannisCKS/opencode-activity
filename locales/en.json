@@ -48,6 +48,10 @@
   "setting.position.header": "Next to Review",
   "setting.position.sidebar": "Sidebar header",
   "setting.position.rune": "Rune default",
+  "setting.recent.title": "Recent history",
+  "setting.recent.description": "How far back the Recent group lists sessions. Catch up and Working always show every session.",
+  "setting.recent.days": "{{count}} days",
+  "setting.recent.all": "All history",
   "button.hidden": "Inbox button hidden",
   "button.hidden.description": "The inbox shortcut still opens it. Run “Show or hide the inbox button” to bring it back.",
   "button.shown": "Inbox button shown"

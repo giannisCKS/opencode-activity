@@ -35,6 +35,10 @@ const MAX_DIRS = 40;
 const ANSWER_FIELDS = 6;
 // How long a burst of server events settles before the plugin reads again.
 const SETTLE = 0.4;
+// The length of a day, for how far back Recent lists sessions.
+const DAY_MS = 86400000;
+// The Recent spans the setting offers, as the select's option values (0 is no limit).
+const DAYS = ["7", "14", "30", "60", "90", "0"];
 // The server events that change what a card shows.
 const EVENTS = [
     "session.created",
@@ -503,11 +507,30 @@ module.exports = plugin.defineWindow(function (ctx) {
         return text.replace(/^\s+/, "");
     }
 
+    // The sections as the Recent span leaves them: only sessions whose age (the `since` the row
+    // shows) is within the chosen days, inclusive. Catch up and Working are always whole, and no
+    // session is deleted; a span of 0 lists every recent session.
+    function shown() {
+        const days = recentDays.Get();
+        if (!(days > 0)) {
+            return sections;
+        }
+        const cutoff = System.Now() - days * DAY_MS;
+        const recent = [];
+        for (const e of sections.recent) {
+            if (e.since >= cutoff) {
+                recent.push(e);
+            }
+        }
+        return { needs: sections.needs, working: sections.working, recent: recent, unread: sections.unread };
+    }
+
     // The rows the filter leaves, in order.
     function visible() {
         const q = query();
+        const sec = shown();
         const out = [];
-        for (const group of [sections.needs, sections.working, sections.recent]) {
+        for (const group of [sec.needs, sec.working, sec.recent]) {
             for (const e of group) {
                 if (model.matches(e, q)) {
                     out.push(e);
@@ -520,7 +543,8 @@ module.exports = plugin.defineWindow(function (ctx) {
     // The first card the filter leaves, for Enter.
     function first() {
         const q = query();
-        for (const group of [sections.needs, sections.working, sections.recent]) {
+        const sec = shown();
+        for (const group of [sec.needs, sec.working, sec.recent]) {
             for (const e of group) {
                 if (model.matches(e, q)) {
                     return e;
@@ -839,7 +863,7 @@ module.exports = plugin.defineWindow(function (ctx) {
             return v.Memo("inbox", version, function () {
                 return view.render(v, {
                     I18n: I18n,
-                    sections: sections,
+                    sections: shown(),
                     now: System.Now(),
                     query: q,
                     filter: filter,
@@ -912,6 +936,9 @@ module.exports = plugin.defineWindow(function (ctx) {
     // header, or Rune's titlebar. One button at a time; the shortcut works with any of them, and
     // with none when a slot is absent or the button is hidden.
     const buttonPosition = Store.Value("buttonPosition", "header");
+    // How far back Recent reaches: a number of days, or 0 for no limit. Catch up and Working are
+    // unaffected, and an older session is only hidden, never dropped.
+    const recentDays = Store.Value("recentDays", 30);
 
     // Whether this placement's button shows now: it is the chosen one and the button isn't hidden.
     function shows(name) {
@@ -963,6 +990,37 @@ module.exports = plugin.defineWindow(function (ctx) {
                     const picked = event && event.value;
                     if (picked === "header" || picked === "sidebar" || picked === "rune") {
                         buttonPosition.Set(picked);
+                    }
+                }),
+            })]);
+        },
+    });
+
+    ctx.AddSetting({
+        id: "recent-days",
+        title: I18n.T("setting.recent.title"),
+        description: I18n.T("setting.recent.description"),
+        keywords: "inbox recent history days age old sessions limit span",
+        render: function (view) {
+            // Rune rekeys the settings root; keep the select's menu anchor on a child.
+            const days = recentDays.Get();
+            return ui.row({}, [ui.select({
+                key: "inbox-pill-recent-days",
+                label: I18n.T("setting.recent.title"),
+                value: String(days),
+                options: [
+                    { value: "7", label: I18n.T("setting.recent.days", { count: 7 }) },
+                    { value: "14", label: I18n.T("setting.recent.days", { count: 14 }) },
+                    { value: "30", label: I18n.T("setting.recent.days", { count: 30 }) },
+                    { value: "60", label: I18n.T("setting.recent.days", { count: 60 }) },
+                    { value: "90", label: I18n.T("setting.recent.days", { count: 90 }) },
+                    { value: "0", label: I18n.T("setting.recent.all") },
+                ],
+                onChange: view.Handler(function (event) {
+                    // Only one of the six values the control offers changes the span.
+                    const picked = event && event.value;
+                    if (DAYS.indexOf(picked) !== -1) {
+                        recentDays.Set(Number(picked));
                     }
                 }),
             })]);
@@ -1092,6 +1150,11 @@ module.exports = plugin.defineWindow(function (ctx) {
 
     buttonPosition.Changed.Connect(function () {
         item.Refresh();
+        changed.Fire();
+    });
+
+    // Another window (or the setting just now) changed the span: Recent redraws.
+    recentDays.Changed.Connect(function () {
         changed.Fire();
     });
 

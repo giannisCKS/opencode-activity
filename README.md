@@ -19,6 +19,10 @@ In **Settings → Extensions → Plugins**, find **Opencode Activity → Button 
 Use **Toggle inbox** when the chosen spot isn't visible. The shortcut also works after running
 **Show or hide the inbox button** from the command palette.
 
+Set **Recent history** in the same section to **7, 14, 30, 60, or 90 days**, or **All history**.
+It defaults to 30 days and doesn't hide **Catch up** or **Working**. With **Sidebar header**
+selected, the button and shortcut open the popover in the same spot.
+
 ## What it shows
 
 - **Catch up**: sessions waiting on you (a question or a permission), longest waiting first, then
@@ -120,5 +124,3 @@ Rune and clicks **Enable** if prompted.
 | `reply.js` | Builds a question's answer as Rune's dock does |
 | `locales/en.json` | Strings |
 | `icons/` | The inbox, filter and spinner icons |
-
-The original `.luau` sources are kept for older Rune builds that still use the Luau runtime.
