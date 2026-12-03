@@ -42,8 +42,13 @@
   "answer.picked": "{{label}}, selected",
   "age.seconds": "{{count}}s",
   "command.button": "Show or hide the inbox button",
-  "command.button.description": "The inbox button at the titlebar's end. Hide it outside the Top tabs layout; ⌘L still opens the inbox.",
+  "command.button.description": "Hide the inbox button; the shortcut still opens the inbox. Choose where it shows under Button position.",
+  "setting.position.title": "Button position",
+  "setting.position.description": "Where the inbox button shows. Its shortcut opens the inbox wherever it is, and when it is hidden.",
+  "setting.position.header": "Next to Review",
+  "setting.position.sidebar": "Sidebar header",
+  "setting.position.rune": "Rune default",
   "button.hidden": "Inbox button hidden",
-  "button.hidden.description": "⌘L still opens the inbox. Run “Show or hide the inbox button” to bring it back.",
+  "button.hidden.description": "The inbox shortcut still opens it. Run “Show or hide the inbox button” to bring it back.",
   "button.shown": "Inbox button shown"
 }
