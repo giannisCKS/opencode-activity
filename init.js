@@ -14,6 +14,7 @@ const model = require("@self/model");
 const view = require("@self/view");
 const hover = require("@self/hover");
 const reply = require("@self/reply");
+const historyEntry = require("@self/history-entry");
 
 const ITEM = "inbox";
 const POPOVER = "inbox";
@@ -944,6 +945,8 @@ module.exports = plugin.defineWindow(function (ctx) {
     function shows(name) {
         return buttonPosition.Get() === name && !buttonHidden.Get();
     }
+
+    historyEntry(ctx);
 
     ctx.AddCommand({
         id: "toggle",
