@@ -1,7 +1,8 @@
 // The Session history dialog: one centered, host-drawn modal (Dialog size `large`), with a fixed
-// header (search and the two filters), a list that builds only its visible rows, and a footer that
-// says what is listed and offers the next page. Rows carry their archive state in words as well as
-// by tone, so archived and active sessions read apart without relying on a colour.
+// header (search and the project, status and time filters), a list that builds only its visible
+// rows, and a footer that says what is listed and offers the next page. Rows carry their archive
+// state in words as well as by tone, so archived and active sessions read apart without relying on
+// a colour.
 //
 // Every label comes from the catalog. A row's press opens that session (the only write this view
 // causes, and only on a deliberate pick); nothing here archives, restores or deletes.
@@ -14,6 +15,10 @@ const ROW_H = 56;
 const ROOT = Object.freeze({ w: "full", h: "full", direction: "col", px: 16, py: 12 });
 const HEAD = Object.freeze({ w: "full", direction: "col", gap: 8, pb: 10 });
 const CONTROLS = Object.freeze({ w: "full", gap: 8, align: "start" });
+// Status and Last updated share one toolbar cell, side by side, so Status sits next to All time.
+// The pair can shrink as a unit, which keeps the search field and project picker their room on a
+// narrow dialog. The selects inside keep only the props this repo already passes them (`w`).
+const FILTERS = Object.freeze({ gap: 8, align: "center", shrink: true, minW: 0 });
 const LIST = Object.freeze({ key: "session-history-list", w: "full", grow: 1, minH: 0, direction: "col", role: "list", scrollY: true });
 const ROW = Object.freeze({ w: "full", direction: "col", px: 12, py: 7, gap: 2, radius: 6, role: "button", hoverTransition: "instant", hoverGroup: true });
 const LIT = Object.freeze({ key: "lit", pin: { top: 0, left: 0, right: 0, bottom: 0 }, radius: 6, fill: "surface-hover", revealOnHover: true, enter: "none", exit: "none" });
@@ -28,8 +33,8 @@ const AGE = Object.freeze({ size: 12, lineHeight: 16, color: "text-faint", tabul
 const BADGE = Object.freeze({ px: 6, h: 18, radius: 4, align: "center", shrink: false });
 const BADGE_TEXT = Object.freeze({ size: 11, lineHeight: 14, color: "text-weak", noWrap: true });
 const FOOT = Object.freeze({ w: "full", px: 2, pt: 8, gap: 8, align: "center", justify: "between" });
-// The footer's two lines (the count and the active window) share the row with the page button:
-// they wrap inside their own column instead of pushing it out.
+// The footer's lines (the count, the active window, and the status when it narrows) share the row
+// with the page button: they wrap inside their own column instead of pushing it out.
 const FOOT_INFO = Object.freeze({ gap: 2, grow: 1, shrink: true, minW: 0 });
 const FOOT_TEXT = Object.freeze({ size: 12, lineHeight: 16, color: "text-faint", wrap: true, w: "full" });
 const MIDDLE = Object.freeze({ w: "full", grow: 1, minH: 120, direction: "col", center: true, gap: 8 });
@@ -192,6 +197,29 @@ function statusOf(env, item) {
     return item.archived ? env.I18n.T("history.status.archived") : env.I18n.T("history.status.active");
 }
 
+// The one archive-state wording shared by the picker's options and the empty state.
+function statusLabel(I18n, status) {
+    if (status === "archived") {
+        return I18n.T("history.status.archived");
+    }
+    if (status === "active") {
+        return I18n.T("history.status.active");
+    }
+    return I18n.T("history.filter.allStatuses");
+}
+
+// The applied status, with anything outside the three offered values read as "all": a stale or
+// missing value narrows nothing, exactly as the model's own filter behaves.
+function appliedStatus(env) {
+    return env.status === "active" || env.status === "archived" ? env.status : "all";
+}
+
+function statusOptions(env) {
+    return history.STATUS_PRESETS.map(function (status) {
+        return { value: status, label: statusLabel(env.I18n, status) };
+    });
+}
+
 // A row's translated dates, computed once and used by both the accessible label and the visible
 // secondary line. Created is the server's own finite value: it is never derived from updated.
 function stamps(env, item) {
@@ -284,10 +312,22 @@ function middle(v, env) {
         ]);
     }
     if (env.rows.length === 0) {
-        // An incomplete walk has read only some pages: never call that the whole window empty.
+        // An incomplete walk has read only some pages: never call that the whole window empty. A
+        // status filter is named in its own words only when it is the sole narrowing and every page
+        // was read; otherwise "no results" stays scoped to the loaded pages or to these filters.
+        const otherFilters = env.query !== "" || env.project !== "all" || env.days > 0;
+        const status = appliedStatus(env);
         let key = "history.empty.loaded";
         if (env.complete) {
-            key = env.query !== "" || env.project !== "all" || env.days > 0 ? "history.empty.filtered" : "history.empty";
+            if (status !== "all" && !otherFilters) {
+                // Every page is read with the archive state as the only narrowing: the state itself
+                // is empty, so it can be said plainly.
+                key = "history.empty." + status;
+            } else {
+                key = otherFilters || status !== "all" ? "history.empty.filtered" : "history.empty";
+            }
+        } else if (status !== "all") {
+            key = "history.empty." + status + ".loaded";
         }
         return ui.row(MIDDLE, [ui.text(I18n.T(key), MESSAGE)]);
     }
@@ -325,16 +365,29 @@ function render(v, env) {
             minW: 120,
         }),
         projectFilter(v, env),
-        ui.select({
-            key: "session-history-time",
-            label: I18n.T("history.filter.time"),
-            value: String(env.days),
-            options: timeOptions(env),
-            w: 150,
-            onChange: v.Handler(function (event) {
-                env.setTime(event && event.value);
+        ui.row(FILTERS, [
+            ui.select({
+                key: "session-history-status",
+                label: I18n.T("history.filter.status"),
+                value: appliedStatus(env),
+                options: statusOptions(env),
+                // The same height and radius as Last updated: two narrow native menus in one cell.
+                w: 130,
+                onChange: v.Handler(function (event) {
+                    env.setStatus(event && event.value);
+                }),
             }),
-        }),
+            ui.select({
+                key: "session-history-time",
+                label: I18n.T("history.filter.time"),
+                value: String(env.days),
+                options: timeOptions(env),
+                w: 140,
+                onChange: v.Handler(function (event) {
+                    env.setTime(event && event.value);
+                }),
+            }),
+        ]),
     ];
 
     const foot = [];
@@ -356,10 +409,16 @@ function render(v, env) {
         } else {
             line = I18n.T("history.partial", { count: env.rows.length });
         }
-        foot.push(ui.col(FOOT_INFO, [
+        const info = [
             ui.text(line, FOOT_TEXT),
             ui.text(I18n.T("history.window", { window: timeLabel(I18n, env.days) }), FOOT_TEXT),
-        ]));
+        ];
+        // The archive state is named only when it narrows the list, so the count is never a
+        // surprise: the default view keeps its two established lines.
+        if (appliedStatus(env) !== "all") {
+            info.push(ui.text(I18n.T("history.statusWindow", { status: statusLabel(I18n, appliedStatus(env)) }), FOOT_TEXT));
+        }
+        foot.push(ui.col(FOOT_INFO, info));
     }
     if (env.phase === "ready" && (env.next != null || env.failed === "more")) {
         foot.push(ui.button({

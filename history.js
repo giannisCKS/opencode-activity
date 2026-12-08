@@ -1,5 +1,5 @@
 // Session history: the top-level sessions the app's own server holds, archived or not, across all
-// projects, newest first, behind the model's filters (project, time span, search).
+// projects, newest first, behind the model's filters (project, time span, archive state, search).
 //
 // The read is the app's own server only (`local:`), for root sessions (`parentID=null`) and
 // deliberately without `archived`, `project` or `directory`, so one walk lists both archive states
@@ -7,6 +7,9 @@
 // anyway is omitted at the page boundary, before any row, count, project option or search sees it.
 // `time.archived` is the only archive signal (a numeric timestamp when present), and
 // `time.updated` is the age every label and span uses.
+//
+// Status is a view filter, never a read parameter: the walk always lists both archive states, so
+// Active and Archived narrow the pages already loaded and switching between them costs no request.
 //
 // The model below takes plain JSON and returns plain rows. The controller takes every window service
 // as an injected function, so it runs under Node with synthetic fixtures and no Rune host.
@@ -16,6 +19,9 @@ const PAGE = 100;
 // The durations the picker offers, in days (0 is all time). A fixed list: the control offers only
 // these, and a stored or typed value outside it changes nothing.
 const DAY_PRESETS = ["1", "7", "30", "90", "365", "0"];
+// The archive states the status picker offers. A fixed list like the spans: "all" keeps the read
+// as it always was (both states), and a value outside the list changes nothing.
+const STATUS_PRESETS = ["all", "active", "archived"];
 const DAY_MS = 86400000;
 
 function isObject(v) {
@@ -231,9 +237,21 @@ function matchesProject(option, query) {
     return true;
 }
 
-// Whether `row` matches the state's filters: project, span (on updated, inclusive) and every search
-// word across title, project label and folder.
+// Whether a row's archive state matches the status filter. Archived is a row's own finite
+// `time.archived`; anything else is active.
+function matchesStatus(row, status) {
+    if (status !== "active" && status !== "archived") {
+        return true;
+    }
+    return (row.archived ? "archived" : "active") === status;
+}
+
+// Whether `row` matches the state's filters: status, project, span (on updated, inclusive) and every
+// search word across title, project label and folder.
 function matches(row, state, names) {
+    if (!matchesStatus(row, state.status)) {
+        return false;
+    }
     const project = state.project != null ? state.project : "all";
     if (project !== "all" && projectKey(row) !== project) {
         return false;
@@ -258,8 +276,8 @@ function matches(row, state, names) {
     return true;
 }
 
-// The rows that show, newest first. Both archive states are always kept; child sessions were
-// already omitted at the page boundary.
+// The rows that show, newest first. Both archive states are always kept; the status filter narrows
+// them here, and child sessions were already omitted at the page boundary.
 function visible(state) {
     if (state == null || !Array.isArray(state.items)) {
         return [];
@@ -329,6 +347,7 @@ function createController(deps) {
         now: typeof deps.now === "function" ? deps.now() : Date.now(),
         project: "all",
         days: 0,
+        status: "all",
         query: "",
     };
     // Every open and close moves the generation; a read carries the one it began under and writes
@@ -541,6 +560,17 @@ function createController(deps) {
         redraw();
     }
 
+    // The status picker's one action. Only the three offered values apply; the read is unchanged,
+    // so switching states never refetches and never discards a loaded page.
+    function setStatus(value) {
+        const raw = String(value);
+        if (STATUS_PRESETS.indexOf(raw) === -1) {
+            return;
+        }
+        state.status = raw;
+        redraw();
+    }
+
     function rows() {
         state.now = typeof deps.now === "function" ? deps.now() : Date.now();
         return visible(state);
@@ -556,6 +586,7 @@ function createController(deps) {
         setProject: setProject,
         setQuery: setQuery,
         setTime: setTime,
+        setStatus: setStatus,
         rows: rows,
         projects: function () {
             return projects(state);
@@ -566,6 +597,7 @@ function createController(deps) {
 module.exports = {
     PAGE: PAGE,
     DAY_PRESETS: DAY_PRESETS,
+    STATUS_PRESETS: STATUS_PRESETS,
     DAY_MS: DAY_MS,
     path: path,
     rowOf: rowOf,

@@ -428,6 +428,11 @@ module.exports = plugin.defineWindow(function (ctx) {
     // -----------------------------------------------------------------------------------------
     // The popover.
 
+    // The handles for the plugin-drawn buttons, so the age tick can ask the host to draw one
+    // again after its popover closes.
+    let headerSlot = null;
+    let sidebarSlot = null;
+
     // While the popover shows, its ages tick.
     let ticking = false;
     function tick() {
@@ -440,6 +445,17 @@ module.exports = plugin.defineWindow(function (ctx) {
             while (true) {
                 await task.wait(1);
                 if (!Popover.IsOpen(POPOVER)) {
+                    // The host dismisses on Esc or a click elsewhere with no plugin callback.
+                    // Older compatible Rune builds may cache the containing chrome without the
+                    // popover state, so ask for a render of the visible button. That render reads
+                    // IsOpen outside the memo, so the button's own memo stays authoritative and
+                    // the selected ink drops even when the surrounding chrome is cached.
+                    if (shows("header") && headerSlot) {
+                        headerSlot.Refresh();
+                    }
+                    if (shows("sidebar") && sidebarSlot) {
+                        sidebarSlot.Refresh();
+                    }
                     break;
                 }
                 since += 1;
@@ -1034,35 +1050,88 @@ module.exports = plugin.defineWindow(function (ctx) {
     // The button, in whichever placement slots its position names.
 
     // The same button in the session header and the sidebar header: the inbox icon and, with
-    // something to catch up, its count. No pressed look: the host dismisses the popover on its
-    // own (a click elsewhere), and a plugin-side toggle can't see that, so it would stay lit.
+    // something to catch up, its count in a small tag to the right of the icon. Its box is a fixed
+    // 32 by 28 points in every state - 1 pt padding, the 16 pt glyph, the 13 pt count slot, 2 pt
+    // padding - so nothing in the header moves as the count changes or the popover opens and
+    // closes. The tag sits in its own slot beside the glyph rather than over it: the inbox ink
+    // reaches 13.5 of its 16 pt box, so a corner overlay covers the flap, while beside it the count
+    // has 2.5 pt of clear ink and covers nothing.
+    //
+    // While the popover shows, the button draws the app's selected surface and the glyph in the
+    // accent ink. The ink is the open signal that survives hover and press: those washes paint
+    // over the selected fill while the pointer is on the button, but they never change the glyph's
+    // color. That state is Rune's own `Popover.IsOpen`: the host dismisses the popover on Esc or a
+    // click elsewhere, which no plugin callback sees, so a flag kept here would stay lit. The read
+    // still happens here, outside the memo, and its value goes into the memo's version, so the
+    // memo stays authoritative: a count change or the age tick's redraw after a dismissal must see
+    // the current state even when an older compatible Rune build caches the surrounding chrome.
+    const BUTTON_W = 32;
+    const BUTTON_H = 28;
+    const BADGE_W = 13;
+    const BADGE_H = 14;
+    const BADGE_MAX = 9;
+
     function trigger(view, key, compact) {
         const count = sections.needs.length;
         const working = sections.working.length;
+        const open = Popover.IsOpen(POPOVER) === true;
         const title = I18n.T("pill.title", { count: count, working: working });
         // The shortcut Rune actually has bound, so a remap shows correctly.
         const keys = Commands.Keybind(ctx.id + ".toggle");
         const help = keys ? title + "  " + keys : title;
-        const version = count + ":" + working + ":" + String(compact) + ":" + (keys || "") + ":" + Theme.Current().id + ":" + Theme.IsDark() + ":" + I18n.Locale().id;
+        const version = count + ":" + working + ":" + String(compact) + ":" + (open ? "open" : "closed") + ":" + (keys || "") + ":" + Theme.Current().id + ":" + Theme.IsDark() + ":" + I18n.Locale().id;
         return view.Memo("trigger-" + key, version, function () {
-            const kids = [ui.icon("inbox", { size: 16, color: "icon-base" })];
-            // A compact header has no room for the count: the tooltip still names it.
-            if (count > 0 && compact !== true) {
-                kids.push(ui.text(String(count), { size: 11, weight: "medium", lineHeight: 14, color: "text-base", tabular: true }));
+            // A compact header used to drop the count: the tag shows there too, where the slot
+            // already exists. Never more than `9+`; the label and the tooltip name the exact
+            // count. An empty slot draws no fill and no text, so zero looks like a bare icon.
+            const tag = count > 0 ? count > BADGE_MAX ? BADGE_MAX + "+" : String(count) : null;
+            // The sidebar alone centres the glyph when no count is drawn: its button is a fixed
+            // 32 pt wide, and the shared 1 pt inset leaves the lone glyph visibly off-centre inside
+            // it, most of all under the open state's highlight. With a count the inset stays, so
+            // the glyph and tag still abut. The session header, compact or not, keeps its 1 pt
+            // inset in both states, so its laid-out look is unchanged. Both are fixed pins, so the
+            // button never grows.
+            const lone = key === SIDEBAR_TRIGGER && tag == null;
+            // The sidebar header sits on the same row as Rune's own header buttons, which draw as
+            // quiet `nav_button` icons (`icon-weak`, the secondary icon tone); the default
+            // `icon-base` reads a step brighter beside them, so the tray looked lit up next to the
+            // grey hamburger. The session header keeps `icon-base`, its own row's tone. Open state
+            // is accent ink in both, and the count's tag is accent either way.
+            const idleInk = key === SIDEBAR_TRIGGER ? "icon-weak" : "icon-base";
+            const kids = [
+                // The glyph: vertically centred in the 28 pt height in every state; across, centred
+                // only in the sidebar's empty state, otherwise 1 pt from the left.
+                ui.box({ pin: { top: (BUTTON_H - 16) / 2, left: lone ? (BUTTON_W - 16) / 2 : 1 }, w: 16, h: 16, center: true }, [
+                    ui.icon("inbox", { size: 16, color: open ? "accent" : idleInk }),
+                ]),
+            ];
+            if (tag != null) {
+                kids.push(ui.box({
+                    key: key + "-count",
+                    pin: { top: (BUTTON_H - BADGE_H) / 2, right: 2 },
+                    w: BADGE_W,
+                    h: BADGE_H,
+                    radius: BADGE_H / 2,
+                    center: true,
+                    fill: "accent",
+                    enter: "none",
+                    exit: "none",
+                }, [
+                    ui.text(tag, { size: 10, weight: "medium", lineHeight: BADGE_H, color: "text-on-accent", tabular: true, noWrap: true }),
+                ]));
             }
             // The memo keys its root, so the button's own key sits a level down.
             return ui.row({}, [
                 ui.row({
                     key: key,
                     role: "button",
-                    h: 28,
-                    px: 6,
-                    gap: 4,
-                    align: "center",
+                    w: BUTTON_W,
+                    h: BUTTON_H,
                     radius: 6,
                     hover: "surface-hover",
                     press: "surface-press",
                     hoverTransition: "instant",
+                    selected: open,
                     label: title,
                     help: help,
                     onPress: view.Handler(function () {
@@ -1073,7 +1142,7 @@ module.exports = plugin.defineWindow(function (ctx) {
         });
     }
 
-    ctx.AddSlot({
+    headerSlot = ctx.AddSlot({
         id: "header-trigger",
         at: "session.header",
         order: HEADER_ORDER,
@@ -1085,7 +1154,7 @@ module.exports = plugin.defineWindow(function (ctx) {
         },
     });
 
-    ctx.AddSlot({
+    sidebarSlot = ctx.AddSlot({
         id: "sidebar-trigger",
         at: "sidebar.header",
         render: function (view, _props) {

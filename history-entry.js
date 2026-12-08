@@ -4,9 +4,10 @@
 // project-picker popover and one keybind.
 //
 // The dialog reads only the app's own server (`local:`), lists both archive states across every
-// project, and opens a session only when a row is picked. It writes nothing: no archive, restore or
-// delete. Project labels come from the app's project list, best effort; a failure there only falls
-// back to folder names.
+// project, and opens a session only when a row is picked. Its Status filter is a view over the
+// loaded rows, so it never changes the read. It writes nothing: no archive, restore or delete.
+// Project labels come from the app's project list, best effort; a failure there only falls back to
+// folder names.
 
 const history = require("@self/history");
 const view = require("@self/history-view");
@@ -254,6 +255,7 @@ module.exports = function register(ctx) {
             now: typeof System.Now === "function" ? System.Now() : ctrl.state.now,
             project: ctrl.state.project,
             days: ctrl.state.days,
+            status: ctrl.state.status,
             query: ctrl.state.query,
             filter: filter,
             projects: ctrl.projects(),
@@ -272,6 +274,9 @@ module.exports = function register(ctx) {
             setTime: function (value) {
                 ctrl.setTime(value);
             },
+            setStatus: function (value) {
+                ctrl.setStatus(value);
+            },
             toggleProject: toggleProject,
         };
     }
@@ -289,6 +294,7 @@ module.exports = function register(ctx) {
                 data.next == null ? "" : "more",
                 data.project,
                 String(data.days),
+                data.status,
                 data.query,
                 filter.Version(),
                 String(data.rows.length),

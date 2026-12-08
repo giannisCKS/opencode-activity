@@ -236,6 +236,7 @@ function stateWith(items, over) {
         now: NOW,
         project: "all",
         days: 0,
+        status: "all",
         query: "",
         names: null,
     }, over || {});
@@ -249,6 +250,87 @@ test("the default view lists both archive states, newest first", function () {
     const rows = history.visible(stateWith([OLD, LIVE, ARCHIVED], {}));
     assert.deepEqual(rows.map(function (r) { return r.id; }), ["ses_live", "ses_arch", "ses_old"]);
     assert.deepEqual(rows.filter(function (r) { return r.archived; }).map(function (r) { return r.id; }), ["ses_arch"]);
+});
+
+test("the status filter keeps only the chosen archive state, and All keeps both", function () {
+    // All statuses is the default and changes nothing: it is the archive-included view.
+    assert.deepEqual(
+        history.visible(stateWith([OLD, LIVE, ARCHIVED], { status: "all" })).map(function (r) { return r.id; }),
+        ["ses_live", "ses_arch", "ses_old"],
+    );
+    // Active keeps the rows with no archived time, archived keeps exactly the ones that have it.
+    assert.deepEqual(
+        history.visible(stateWith([OLD, LIVE, ARCHIVED], { status: "active" })).map(function (r) { return r.id; }),
+        ["ses_live", "ses_old"],
+    );
+    assert.deepEqual(
+        history.visible(stateWith([OLD, LIVE, ARCHIVED], { status: "archived" })).map(function (r) { return r.id; }),
+        ["ses_arch"],
+    );
+    // A value outside the three offered ones narrows nothing, exactly like the time presets.
+    assert.equal(history.visible(stateWith([OLD, LIVE, ARCHIVED], { status: "everything" })).length, 3);
+    assert.equal(history.visible(stateWith([OLD, LIVE, ARCHIVED], { status: null })).length, 3);
+});
+
+test("status composes with project, span and search instead of replacing them", function () {
+    // Archived and the beta project: the intersection, not either filter's own list.
+    assert.deepEqual(
+        history.visible(stateWith([LIVE, OLD, ARCHIVED], { status: "archived", project: "project:prj_b" }))
+            .map(function (r) { return r.id; }),
+        ["ses_arch"],
+    );
+    // Active with a two-day span drops OLD (50 h) and keeps LIVE, never the archived row.
+    assert.deepEqual(
+        history.visible(stateWith([LIVE, OLD, ARCHIVED], { status: "active", days: 2 }))
+            .map(function (r) { return r.id; }),
+        ["ses_live"],
+    );
+    // Search still reads titles; an archived row that no longer matches stays out.
+    assert.deepEqual(
+        history.visible(stateWith([LIVE, OLD, ARCHIVED], { status: "archived", query: "spike" }))
+            .map(function (r) { return r.id; }),
+        ["ses_arch"],
+    );
+    assert.deepEqual(
+        history.visible(stateWith([LIVE, OLD, ARCHIVED], { status: "archived", query: "refactor" })),
+        [],
+    );
+});
+
+test("the status filter never narrows the read: it is a view over the pages already walked", async function () {
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([
+            session({ id: "ses_live", time: { created: 1, updated: NOW - HOUR } }),
+            session({ id: "ses_arch", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } }),
+        ], "cur_2") },
+        { ok: true, status: 200, json: [] },
+    ]);
+    const before = deps.fetches().map(function (c) { return c.path; });
+    ctrl.setStatus("archived");
+    assert.equal(ctrl.state.status, "archived");
+    assert.deepEqual(ctrl.rows().map(function (r) { return r.id; }), ["ses_arch"]);
+    // Switching cheapens nothing and costs nothing: the same first-page read, no archive param.
+    assert.deepEqual(deps.fetches().map(function (c) { return c.path; }), before);
+    assert.equal(before[0].indexOf("archived"), -1);
+    // Both pages stay loaded, so switching back restores both rows without a new read.
+    ctrl.setStatus("all");
+    assert.deepEqual(ctrl.rows().map(function (r) { return r.id; }), ["ses_live", "ses_arch"]);
+    // Load more still walks the same unfiltered cursor.
+    assert.equal(ctrl.state.next, "cur_2");
+});
+
+test("the status picker accepts only its three offered values", function () {
+    const { ctrl } = { ctrl: history.createController(fakeDeps([])) };
+    assert.equal(ctrl.state.status, "all");
+    ctrl.setStatus("archived");
+    assert.equal(ctrl.state.status, "archived");
+    ctrl.setStatus("active");
+    assert.equal(ctrl.state.status, "active");
+    ctrl.setStatus("deleted");
+    assert.equal(ctrl.state.status, "active");
+    ctrl.setStatus(undefined);
+    assert.equal(ctrl.state.status, "active");
+    assert.deepEqual(history.STATUS_PRESETS, ["all", "active", "archived"]);
 });
 
 test("a project filter keeps that project only, and labels fall back to the folder", function () {

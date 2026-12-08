@@ -261,6 +261,7 @@ function envFor(over) {
         now: 1765000000000,
         project: "all",
         days: 0,
+        status: "all",
         query: "",
         filter: { Version: function () { return 0; } },
         projects: [],
@@ -271,6 +272,7 @@ function envFor(over) {
         loadMore: function () {},
         retry: function () {},
         setTime: function () {},
+        setStatus: function () {},
         toggleProject: function () {},
     };
     return Object.assign(base, over || {});
@@ -521,6 +523,66 @@ test("an empty page with a cursor says loaded sessions are empty, not the whole 
     assert.equal(texts(viewModule.render(view(), envFor({ rows: [], complete: true, query: "zzz" }))).includes("history.empty.filtered"), true);
 });
 
+test("Archived with no match in a partial walk names the loaded results and keeps Load more", function () {
+    // Some pages are unread, so the message may only speak about what was loaded, and the cursor
+    // must survive: Load more is how the user reaches an archive this walk has not seen yet.
+    const partial = viewModule.render(view(), envFor({ status: "archived", rows: [], next: "cur_2", complete: false }));
+    assert.equal(texts(partial).includes("history.empty.archived.loaded"), true);
+    assert.equal(texts(partial).includes("history.empty.archived"), false);
+    assert.equal(texts(partial).includes("history.empty"), false);
+    assert.equal(texts(partial).includes("history.empty.loaded"), false);
+    assert.equal(all(partial).some(function (n) { return n.kind === "button" && n.props.text === "history.more"; }), true);
+
+    // Active gets its own parallel wording; neither claims the archive is empty.
+    const active = viewModule.render(view(), envFor({ status: "active", rows: [], next: "cur_2", complete: false }));
+    assert.equal(texts(active).includes("history.empty.active.loaded"), true);
+    assert.equal(all(active).some(function (n) { return n.kind === "button" && n.props.text === "history.more"; }), true);
+
+    // A repeated cursor is still not the whole archive: the same loaded-results wording holds.
+    assert.equal(
+        texts(viewModule.render(view(), envFor({ status: "archived", rows: [], limited: true, complete: false }))).includes("history.empty.archived.loaded"),
+        true,
+    );
+});
+
+test("a fully walked Archived with no match says so plainly, without over-claiming under other filters", function () {
+    // Every page is read and no other filter is on: the archive itself has no archived rows.
+    const whole = viewModule.render(view(), envFor({ status: "archived", rows: [], next: null, complete: true }));
+    assert.equal(texts(whole).includes("history.empty.archived"), true);
+    assert.equal(texts(whole).includes("history.empty.filtered"), false);
+    assert.equal(all(whole).some(function (n) { return n.kind === "button" && n.props.text === "history.more"; }), false);
+
+    // Search narrowed the read: never assert "no archived sessions" as the archive's own fact.
+    for (const constrained of [
+        { query: "zzz" },
+        { project: "project:prj_b" },
+        { days: 7 },
+        { query: "zzz", project: "project:prj_b" },
+    ]) {
+        const tree = viewModule.render(view(), envFor(Object.assign({ status: "archived", rows: [], next: null, complete: true }, constrained)));
+        assert.equal(texts(tree).includes("history.empty.filtered"), true, JSON.stringify(constrained));
+        assert.equal(texts(tree).includes("history.empty.archived"), false, JSON.stringify(constrained));
+    }
+
+    // The same care applies to Active: "No sessions match these filters" when anything else narrows.
+    const activeFiltered = viewModule.render(view(), envFor({ status: "active", rows: [], next: null, complete: true, query: "zzz" }));
+    assert.equal(texts(activeFiltered).includes("history.empty.filtered"), true);
+});
+
+test("the footer names the archive state only when it narrows the list", function () {
+    // The default view keeps exactly its old two lines.
+    const all = viewModule.render(view(), envFor({ rows: [rowData("a")], complete: true }));
+    assert.equal(footerTexts(all).some(function (t) { return String(t).indexOf("history.statusWindow") === 0; }), false);
+
+    // A status filter adds one plain line so the count is not a surprise.
+    const archived = recordingI18n();
+    const tree = viewModule.render(view(), envFor({ I18n: archived, status: "archived", rows: [rowData("a", { archived: true })], complete: true }));
+    const statusWindow = archived.said.find(function (c) { return c.key === "history.statusWindow"; });
+    assert.ok(statusWindow);
+    assert.equal(statusWindow.args.status, "history.status.archived");
+    assert.equal(footerTexts(tree).includes("history.window"), true);
+});
+
 test("the filters are present, carry current values, and hand picks to the controller", function () {
     const picks = [];
     const sessionEditor = { Version: function () { return 0; } };
@@ -529,17 +591,26 @@ test("the filters are present, carry current values, and hand picks to the contr
         I18n: I18n,
         project: "project:prj_b",
         days: 7,
+        status: "archived",
         query: "parser",
         filter: sessionEditor,
         projects: [{ value: "project:prj_b", label: "Beta" }],
         setTime: function (v) { picks.push(["time", v]); },
+        setStatus: function (v) { picks.push(["status", v]); },
     }));
-    const select = all(tree).filter(function (n) { return n.kind === "select"; });
-    // Project is an in-flow disclosure trigger; only the time filter stays a native select.
-    assert.equal(select.length, 1);
-    assert.equal(select[0].props.value, "7");
-    select[0].props.onChange({ value: "30" });
-    assert.deepEqual(picks, [["time", "30"]]);
+    const selects = all(tree).filter(function (n) { return n.kind === "select"; });
+    // Project is an in-flow disclosure trigger; Status and Last updated stay native selects, in
+    // that order, so Status is the neighbour of All time.
+    assert.equal(selects.length, 2);
+    const [status, time] = selects;
+    assert.equal(status.props.key, "session-history-status");
+    assert.equal(status.props.value, "archived");
+    assert.deepEqual(status.props.options.map(function (o) { return o.value; }), ["all", "active", "archived"]);
+    assert.equal(status.props.options[0].label, "history.filter.allStatuses");
+    status.props.onChange({ value: "active" });
+    assert.equal(time.props.value, "7");
+    time.props.onChange({ value: "30" });
+    assert.deepEqual(picks, [["status", "active"], ["time", "30"]]);
 
     const trigger = byKey(tree, "session-history-project-trigger");
     assert.ok(trigger);
@@ -557,11 +628,50 @@ test("the filters are present, carry current values, and hand picks to the contr
     assert.deepEqual(field.props.keys, ["ArrowDown"]);
 });
 
+test("the status select defaults to All statuses and a stale value reads as All", function () {
+    const I18n = recordingI18n();
+    const defaults = viewModule.render(view(), envFor({ I18n: I18n }));
+    const select = all(defaults).filter(function (n) { return n.kind === "select"; })[0];
+    assert.equal(select.props.value, "all");
+    assert.equal(select.props.label, "history.filter.status");
+    assert.deepEqual(select.props.options.map(function (o) { return o.label; }), [
+        "history.filter.allStatuses",
+        "history.status.active",
+        "history.status.archived",
+    ]);
+    // An unknown value narrows nothing and the control still shows the applied, unfiltered choice.
+    const stale = viewModule.render(view(), envFor({ status: "everything" }));
+    assert.equal(all(stale).filter(function (n) { return n.kind === "select"; })[0].props.value, "all");
+});
+
 test("the scope line is always drawn, so the all-projects/all-archive view is stated", function () {
     for (const phase of ["ready", "loading", "error"]) {
         const tree = viewModule.render(view(), envFor({ phase: phase }));
         assert.equal(texts(tree).includes("history.scope"), true, phase);
     }
+});
+
+test("both filter selects stay native neighbours in one shrinkable toolbar cell", function () {
+    const tree = viewModule.render(view(), envFor({}));
+    const selects = all(tree).filter(function (n) { return n.kind === "select"; });
+    assert.deepEqual(selects.map(function (n) { return n.props.key; }), ["session-history-status", "session-history-time"]);
+    for (const select of selects) {
+        // Same native control, not a custom menu: labelled, and none of the picker popover machinery.
+        assert.equal(typeof select.props.label, "string");
+        assert.equal(select.props.menuTrigger, undefined);
+        assert.equal(typeof select.props.w, "number");
+    }
+    // Status is drawn before Last updated, in the cell that follows the project trigger's cell, and
+    // that cell may shrink so the search field keeps its room.
+    const cell = parentOf(tree, selects[0]);
+    assert.equal(parentOf(tree, selects[1]), cell);
+    assert.equal(cell.kind, "row");
+    assert.equal(cell.props.shrink, true);
+    assert.equal(cell.props.minW, 0);
+    const toolbar = parentOf(tree, cell);
+    assert.equal(toolbar.kind, "row");
+    assert.equal(toolbar.children.length, 3);
+    assert.equal(toolbar.children[2], cell);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -772,7 +882,8 @@ test("the popover root is the nominal width on an opaque floating surface with o
     assert.equal(list.props.minH, 0);
     assert.equal(list.props.maxH >= 105 && list.props.maxH <= 116, true);
 
-    // The dialog keeps one row of three toolbar cells; the popover content is not in it.
+    // The dialog keeps one row of three toolbar cells: search, the project trigger, then the
+    // filters cell (Status beside Last updated). The popover content is not in it.
     const dialog = viewModule.render(view(), envFor({ projects: projects }));
     const trigger = byKey(dialog, "session-history-project-trigger");
     const column = parentOf(dialog, trigger);
@@ -782,7 +893,10 @@ test("the popover root is the nominal width on an opaque floating surface with o
     assert.equal(toolbar.kind, "row");
     assert.equal(toolbar.props.align, "start");
     assert.equal(toolbar.children.length, 3);
-    assert.ok(all(dialog).some(function (n) { return n.kind === "select"; }));
+    assert.deepEqual(
+        all(dialog).filter(function (n) { return n.kind === "select"; }).map(function (n) { return n.props.key; }),
+        ["session-history-status", "session-history-time"],
+    );
     assert.equal(byKey(dialog, "session-history-project-list"), undefined);
     assert.equal(byKey(dialog, "session-history-project-search"), undefined);
     assert.equal(byKey(dialog, "session-history-project-all"), undefined);
@@ -1075,7 +1189,7 @@ test("picking a project changes only that filter, intersects session/time, and s
     const made = await openHistory(sessionsWithCatalog());
     made.editors[0].SetText("session");
     let tree = made.spec.render(view(), {});
-    all(tree).find(function (n) { return n.kind === "select"; }).props.onChange({ value: "7" });
+    byKey(tree, "session-history-time").props.onChange({ value: "7" });
     tree = made.spec.render(view(), {});
     assert.deepEqual(historyRowIds(tree), ["ses_a", "ses_b"]);
 
@@ -1095,7 +1209,9 @@ test("picking a project changes only that filter, intersects session/time, and s
     assert.deepEqual(historyRowIds(tree), ["ses_b"]);
     // The session search and the time span are untouched by the project pick.
     assert.equal(byKey(tree, "session-history-search").props.clearable, true);
-    assert.equal(all(tree).find(function (n) { return n.kind === "select"; }).props.value, "7");
+    assert.equal(byKey(tree, "session-history-time").props.value, "7");
+    // The status filter is untouched too: the pick narrows one dimension only.
+    assert.equal(byKey(tree, "session-history-status").props.value, "all");
 
     // Reopen: the popover query starts empty while the applied project stays Beta.
     byKey(tree, "session-history-project-trigger").props.onPress();
@@ -1225,4 +1341,104 @@ test("opening a session from a row closes the popover with no focus left pending
     assert.equal(made.calls.some(function (c) { return c.kind === "tab.open"; }), true);
     assert.equal(made.popover.openId, null);
     assert.deepEqual(focusKeys(made.calls), []);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Status filter, end to end
+
+// A page holding one active and one archived root, then a second page with one active root: enough
+// to prove status composes with a walk that still has a cursor.
+function mixedArchive() {
+    return [
+        { ok: true, status: 200, json: { data: [
+            { id: "ses_live", title: "Live work", projectID: "prj_a", time: { created: 1, updated: NOW - 3600000 }, location: { directory: "/work/alpha" } },
+            { id: "ses_arch", title: "Archived work", projectID: "prj_b", time: { created: 1, updated: NOW - 7200000, archived: NOW - 3600000 }, location: { directory: "/work/beta" } },
+        ], cursor: { next: "cur_2" } } },
+        { ok: true, status: 200, json: [
+            { id: "prj_a", name: "Alpha app", canonical: "/work/alpha" },
+            { id: "prj_b", name: "Beta app", canonical: "/work/beta" },
+        ] },
+        { ok: true, status: 200, json: { data: [
+            { id: "ses_older", title: "Older work", projectID: "prj_a", time: { created: 1, updated: NOW - 90000000 }, location: { directory: "/work/alpha" } },
+        ], cursor: { next: null } } },
+    ];
+}
+
+test("the dialog defaults to All statuses and each pick narrows without another read", async function () {
+    const made = await openHistory(mixedArchive());
+    let tree = made.spec.render(view(), {});
+    assert.equal(byKey(tree, "session-history-status").props.value, "all");
+    // The default view is unchanged: both archive states appear.
+    assert.deepEqual(historyRowIds(tree), ["ses_live", "ses_arch"]);
+
+    const reads = function () { return made.calls.filter(function (c) { return c.kind === "fetch"; }).length; };
+    const before = reads();
+
+    byKey(tree, "session-history-status").props.onChange({ value: "active" });
+    tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_live"]);
+    assert.equal(byKey(tree, "session-history-status").props.value, "active");
+
+    byKey(tree, "session-history-status").props.onChange({ value: "archived" });
+    tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_arch"]);
+
+    // Switching states is a view over loaded rows: no request, and the cursor still offers a page.
+    assert.equal(reads(), before);
+    assert.equal(byKey(tree, "session-history-more").props.text, "history.more");
+
+    // Composed with search, the archived pick still intersects rather than replacing it.
+    made.editors[0].SetText("live");
+    tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), []);
+    assert.equal(texts(tree).includes("history.empty.archived.loaded"), true);
+    assert.equal(byKey(tree, "session-history-more").props.text, "history.more");
+    made.editors[0].SetText("");
+});
+
+test("Archived with nothing archived yet keeps a way to reach the unread pages", async function () {
+    // Only active rows are loaded, and a cursor remains: the message speaks of loaded results and
+    // Load more reaches the rest of the walk.
+    const made = await openHistory([
+        { ok: true, status: 200, json: { data: [
+            { id: "ses_live", title: "Live work", projectID: "prj_a", time: { created: 1, updated: NOW - 3600000 }, location: { directory: "/work/alpha" } },
+        ], cursor: { next: "cur_2" } } },
+        { ok: true, status: 200, json: [] },
+        { ok: true, status: 200, json: { data: [
+            { id: "ses_arch", title: "Older archived", projectID: "prj_a", time: { created: 1, updated: NOW - 90000000, archived: NOW - 80000000 }, location: { directory: "/work/alpha" } },
+        ], cursor: { next: null } } },
+    ]);
+    let tree = made.spec.render(view(), {});
+    byKey(tree, "session-history-status").props.onChange({ value: "archived" });
+    tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), []);
+    assert.equal(texts(tree).includes("history.empty.archived.loaded"), true);
+    assert.equal(texts(tree).includes("history.empty.archived"), false);
+    byKey(tree, "session-history-more").props.onPress();
+    await tick();
+    await tick();
+    tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_arch"]);
+});
+
+test("an exhausted walk with a status that finds nothing reports nothing and stops offering more", async function () {
+    const made = await openHistory([
+        { ok: true, status: 200, json: { data: [
+            { id: "ses_live", title: "Live work", projectID: "prj_a", time: { created: 1, updated: NOW - 3600000 }, location: { directory: "/work/alpha" } },
+        ], cursor: { next: null } } },
+        { ok: true, status: 200, json: [] },
+    ]);
+    let tree = made.spec.render(view(), {});
+    byKey(tree, "session-history-status").props.onChange({ value: "archived" });
+    tree = made.spec.render(view(), {});
+    assert.equal(texts(tree).includes("history.empty.archived"), true);
+    assert.equal(byKey(tree, "session-history-more"), undefined);
+
+    // The closed dialog and a reopen keep the applied status, as project and span do.
+    made.spec.onDismiss();
+    made.command.run();
+    await tick();
+    await tick();
+    tree = made.spec.render(view(), {});
+    assert.equal(byKey(tree, "session-history-status").props.value, "archived");
 });
