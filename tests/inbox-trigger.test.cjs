@@ -718,13 +718,17 @@ test("a press toggles the host popover, the drawn state follows it, and rapid pr
     tree = renderSlot(h, "header-trigger", { sessionId: "ses_a" });
     assert.equal(button(tree, HEADER_KEY).props.selected, false);
 
-    // The sidebar button shares the shortcut's anchor, as it always has.
+    // The sidebar button anchors its own popover, so the host places it from the button's real
+    // box rather than a guessed window offset.
     h.stores.buttonPosition.Set("sidebar");
     tree = renderSlot(h, "sidebar-trigger", {});
     button(tree, SIDEBAR_KEY).props.onPress();
     const side = h.popover.toggles[h.popover.toggles.length - 1];
-    assert.equal(side.anchorKey, "inbox-pill-shortcut-anchor");
+    assert.equal(side.anchorKey, "inbox-pill-sidebar-edge", "the divider edge, not the 32 pt button");
     assert.equal(side.triggerKey, SIDEBAR_KEY);
+    assert.equal(side.side, "right");
+    assert.equal(side.align, "start");
+    assert.equal(side.gap, 6);
 });
 
 test("a keyboard opening dismissed by the host asks for a redraw that clears the header pill", async function () {
@@ -817,8 +821,14 @@ test("the dismissal redraw follows the placement, and a hidden button leaves the
     let tree = renderSlot(h, "sidebar-trigger", {});
     assert.equal(button(tree, SIDEBAR_KEY).props.selected, true);
     let spec = h.popover.toggles[h.popover.toggles.length - 1];
+    // A shortcut never anchors to the sidebar edge: with no visibility query for the navigation
+    // sidebar, a last-draw flag could be stale, so it always uses the always-drawn overlay.
     assert.equal(spec.anchorKey, "inbox-pill-shortcut-anchor");
     assert.equal(spec.triggerKey, undefined);
+    assert.equal(spec.side, "bottom");
+    // The sidebar keeps its reply-card room on the list's right, so the popover's top-left is its
+    // anchor's, not its top-right: align start.
+    assert.equal(spec.align, "start");
     const openBuilds = h.view.builds.length;
 
     // An outside click: same host-owned state change, again with no plugin Close or Toggle.
@@ -858,6 +868,163 @@ test("the dismissal redraw follows the placement, and a hidden button leaves the
     await tick();
     await tick();
     assert.equal(h.calls.filter(function (c) { return c.kind === "refresh"; }).length, before, "no visible placement, no redraw");
+});
+
+// A press can only come from the button that is mounted, so it anchors to the header slot's
+// trailing edge. A shortcut has no such proof and the contract exposes no navigation-sidebar
+// visibility query, so it always uses the always-drawn overlay anchor.
+test("a sidebar press anchors to the header slot edge, its top level with the button", async function () {
+    const h = await booted({ sessions: sessionsFor(2, 0), position: "sidebar" });
+    const tree = renderSlot(h, "sidebar-trigger", {});
+
+    button(tree, SIDEBAR_KEY).props.onPress();
+    const spec = h.popover.toggles[h.popover.toggles.length - 1];
+    assert.equal(spec.id, "inbox");
+    assert.equal(spec.anchorKey, "inbox-pill-sidebar-edge");
+    assert.equal(spec.triggerKey, SIDEBAR_KEY, "a press returns focus to its own button");
+    assert.equal(spec.side, "right");
+    assert.equal(spec.align, "start");
+    assert.equal(spec.gap, 6);
+
+    // The open state follows the host, and closing it clears the pill.
+    await tick();
+    assert.equal(button(renderSlot(h, "sidebar-trigger", {}), SIDEBAR_KEY).props.selected, true);
+    h.popover.Close();
+    assert.equal(button(renderSlot(h, "sidebar-trigger", {}), SIDEBAR_KEY).props.selected, false);
+});
+
+test("a sidebar shortcut always uses the always-drawn overlay anchor", async function () {
+    const h = await booted({ sessions: sessionsFor(2, 0), position: "sidebar" });
+    // The button is drawn: a last-draw flag would say "anchor to it", but that flag can be stale
+    // after a collapse, so the shortcut does not consult it.
+    renderSlot(h, "sidebar-trigger", {});
+    h.commands.find(function (c) { return c.id === "toggle"; }).run();
+    await tick();
+    const spec = h.popover.toggles[h.popover.toggles.length - 1];
+    assert.equal(spec.anchorKey, "inbox-pill-shortcut-anchor");
+    assert.equal(spec.triggerKey, undefined);
+    assert.equal(spec.side, "bottom");
+    assert.equal(spec.align, "start");
+});
+
+test("a sidebar drawn then unmounted without a re-render still opens the shortcut safely", async function () {
+    // The case a last-render flag got wrong: the host unmounts the slot on collapse without
+    // calling render again. Nothing in the plugin records that, so the shortcut must not depend
+    // on a drawn flag; it names the always-drawn anchor, which stays mounted in the overlay.
+    const h = await booted({ sessions: sessionsFor(2, 0), position: "sidebar" });
+    renderSlot(h, "sidebar-trigger", {});
+
+    // The sidebar goes away with no render call: no collapse hook, no Refresh, no signal.
+    await tick();
+    await tick();
+
+    h.commands.find(function (c) { return c.id === "toggle"; }).run();
+    await tick();
+    assert.equal(h.popover.open, true);
+    const spec = h.popover.toggles[h.popover.toggles.length - 1];
+    assert.equal(spec.anchorKey, "inbox-pill-shortcut-anchor", "never names an unmounted slot key");
+    assert.equal(spec.side, "bottom");
+
+    // The overlay anchor really is still drawn with the button gone.
+    const overlay = renderSlot(h, "trigger");
+    assert.ok(byKey(overlay, "inbox-pill-shortcut-anchor"));
+
+    // And a later press still works from the edge, since only a mounted button can press.
+    h.popover.Close();
+    const tree = renderSlot(h, "sidebar-trigger", {});
+    button(tree, SIDEBAR_KEY).props.onPress();
+    const after = h.popover.toggles[h.popover.toggles.length - 1];
+    assert.equal(after.anchorKey, "inbox-pill-sidebar-edge");
+    assert.equal(after.triggerKey, SIDEBAR_KEY);
+});
+
+test("the sidebar's edge anchor sits on the button's trailing edge, not inside the button", async function () {
+    // The row is exactly the button's 32 pt: a full-width row claimed the whole shared
+    // sidebar-header group and pushed the next contribution under the app's own toggle. The
+    // anchor is an empty 1 pt box pinned to that row's trailing edge, taking no layout room.
+    const h = await booted({ sessions: sessionsFor(1, 0), position: "sidebar" });
+    const tree = renderSlot(h, "sidebar-trigger", {});
+
+    const edge = byKey(tree, "inbox-pill-sidebar-edge");
+    assert.ok(edge, "the edge anchor is drawn in the sidebar header");
+    assert.equal(edge.kind, "box");
+    assert.equal(edge.props.w, 1, "a point, not a region");
+    assert.equal(edge.props.h, 28, "as tall as the button, so align start is its top row");
+    assert.equal(edge.props.pin.right, 0, "pinned to the slot's trailing edge");
+    assert.equal(edge.props.pin.top, 0);
+    assert.equal(edge.props.pin.left, undefined, "pinned to one edge, not stretched");
+    assert.deepEqual(edge.children, [], "an empty box, with nothing to press");
+
+    // The button keeps its own fixed box and stays the only Tab stop and press target.
+    const head = button(tree, SIDEBAR_KEY);
+    assert.ok(head);
+    assert.equal(head.props.w, 32);
+    assert.equal(head.props.h, 28);
+    assert.equal(byKey(tree, "inbox-pill-sidebar-edge") === head, false);
+    const focusables = all(tree).filter(function (n) { return n.props && n.props.focusable === true; });
+    assert.equal(focusables.length, 0, "the edge anchor adds no Tab stop");
+    const controls = all(tree).filter(function (n) { return n.props && n.props.role === "button"; });
+    assert.equal(controls.length, 1, "the edge anchor is not a second button");
+
+    // The header placement gains no such anchor: its popover still opens below its own button.
+    h.stores.buttonPosition.Set("header");
+    await tick();
+    await tick();
+    const header = renderSlot(h, "header-trigger", { sessionId: "ses_a" });
+    assert.equal(byKey(header, "inbox-pill-sidebar-edge"), undefined);
+    assert.ok(button(header, HEADER_KEY));
+});
+
+test("moving the placement away keeps the shortcut safe and the press off the edge", async function () {
+    const h = await booted({ sessions: sessionsFor(2, 0), position: "sidebar" });
+    renderSlot(h, "sidebar-trigger", {});
+    const command = h.commands.find(function (c) { return c.id === "toggle"; });
+
+    // The placement moved to the header. No sidebar slot is drawn, so nothing names its edge.
+    h.stores.buttonPosition.Set("header");
+    await tick();
+    await tick();
+    command.run();
+    await tick();
+    const moved = h.popover.toggles[h.popover.toggles.length - 1];
+    assert.equal(moved.anchorKey, "inbox-pill-shortcut-anchor", "the shortcut never names the sidebar edge");
+    assert.equal(moved.side, "bottom");
+
+    // The sidebar button is not drawn at this placement, so there is nothing to press there; the
+    // header button opens below itself as before.
+    h.popover.Close();
+    const header = renderSlot(h, "header-trigger", { sessionId: "ses_a" });
+    assert.equal(button(header, HEADER_KEY).props.role, "button");
+    button(header, HEADER_KEY).props.onPress();
+    const press = h.popover.toggles[h.popover.toggles.length - 1];
+    assert.equal(press.anchorKey, HEADER_KEY);
+    assert.equal(press.side, "bottom");
+});
+
+test("the header and titlebar placements keep their own anchoring and sizing", async function () {
+    // The sidebar fix must not reach the other placements.
+    const h = await booted({ sessions: sessionsFor(1, 0), position: "header" });
+    let tree = renderSlot(h, "header-trigger", { sessionId: "ses_a" });
+    button(tree, HEADER_KEY).props.onPress();
+    let spec = h.popover.toggles[h.popover.toggles.length - 1];
+    assert.equal(spec.anchorKey, HEADER_KEY);
+    assert.equal(spec.triggerKey, HEADER_KEY);
+    assert.equal(spec.side, "bottom");
+    assert.equal(spec.align, "end");
+    assert.equal(spec.gap, 6);
+
+    // The titlebar placement still names Rune's own item, which the host moves with the layout.
+    h.popover.Close();
+    h.stores.buttonPosition.Set("rune");
+    await tick();
+    await tick();
+    h.commands.find(function (c) { return c.id === "toggle"; }).run();
+    await tick();
+    spec = h.popover.toggles[h.popover.toggles.length - 1];
+    assert.equal(spec.anchorKey, "plugin-titlebar-inbox-pill.inbox");
+    assert.equal(spec.triggerKey, "plugin-titlebar-inbox-pill.inbox");
+    assert.equal(spec.side, "bottom");
+    assert.equal(spec.align, "end");
 });
 
 test("the badge adds no focusable control and the button keeps the press target", async function () {

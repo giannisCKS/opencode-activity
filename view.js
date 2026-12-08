@@ -665,13 +665,17 @@ function render(v, env) {
     // kept inside the popover's height.
     const listH = Math.min(y + INSET, LIST_MAX_H) + FOOT_H;
     const h = hovered;
+    // The sidebar placement opens beside the divider on the sidebar's right, so the room for the
+    // card sits on the list's right there and the card meets the list's right edge. Every other
+    // placement keeps it on the left, as before.
+    const sidebar = env.sidebar === true;
     const slot = [];
     if (h && waits(h)) {
         // Where it first showed, so rows moving under it don't move it while it's being answered.
         const top = env.cardTop(key(h), Math.max(0, Math.min(hoveredTop, listH - hovercardHeight(env, h))));
         slot.push(ui.box(now({
             key: "inbox-pill-hover-pin-" + key(h),
-            pin: { top: top, right: 0 },
+            pin: sidebar ? { top: top, left: 0 } : { top: top, right: 0 },
             onHover: v.Handler(function (ev) {
                 env.hoverCard(ev.entered === true);
             }),
@@ -689,7 +693,7 @@ function render(v, env) {
         key: "inbox-pill-hover-slot",
         w: HOVER_W,
         h: "full",
-        pin: { top: 0, left: 0 },
+        pin: sidebar ? { top: 0, right: 0 } : { top: 0, left: 0 },
         // A press beside the list closes the popover, but it's no Tab stop (Rune makes anything
         // pressable a button, and a Tab stop, unless it's a group).
         role: "group",
@@ -699,8 +703,9 @@ function render(v, env) {
         }),
     }, slot);
     // The card meets the list's edge with no gap and draws over it, as Rune's flyouts do: the list
-    // comes first, and the card's room, kept by the padding, is pinned after it.
-    return ui.row({ key: "inbox-pill-root", pl: HOVER_W, align: "start" }, [list, beside]);
+    // comes first, and the card's room, kept by the padding, is pinned after it. The sidebar
+    // placement mirrors the room to the right, so the list keeps its place beside the divider.
+    return ui.row({ key: "inbox-pill-root", align: "start", pl: sidebar ? undefined : HOVER_W, pr: sidebar ? HOVER_W : undefined }, [list, beside]);
 }
 
 module.exports = {

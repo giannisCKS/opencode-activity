@@ -24,6 +24,11 @@ const SHORTCUT_ANCHOR = "inbox-pill-shortcut-anchor";
 // anchor, so a click opens beside the button that asked.
 const HEADER_TRIGGER = "inbox-pill-header-trigger";
 const SIDEBAR_TRIGGER = "inbox-pill-sidebar-trigger";
+// An invisible 1 pt box on the sidebar header's trailing edge. The sidebar button cannot anchor
+// the popover itself: its own right edge is only 32 pt in, so the popover would open over the
+// sidebar's list. This box sits on the edge the sidebar is actually laid out to, so the popover
+// opens just past the divider, whatever width the sidebar has.
+const SIDEBAR_EDGE = "inbox-pill-sidebar-edge";
 // The session header's order: after the app's own header controls (Context usage 10, Session
 // details 20), so the button sits just before Review at the header's end.
 const HEADER_ORDER = 90;
@@ -479,6 +484,9 @@ module.exports = plugin.defineWindow(function (ctx) {
 
     // A click passes its button's key for focus restoration. The shortcut still works when no
     // button is visible, using the always-drawn anchor for the chosen side of the window.
+    //
+    // A sidebar press anchors to the header slot's trailing edge, so the popover opens beside
+    // the sidebar rather than over its list. The host flips and fits it in a narrow window.
     function toggle(anchorKey) {
         if (Dialog.AnyOpen()) {
             return;
@@ -495,16 +503,39 @@ module.exports = plugin.defineWindow(function (ctx) {
             // Rune relocates its own item when the tab layout changes.
             anchor = "plugin-titlebar-" + ctx.id + "." + ITEM;
         }
-        // Share the sidebar-side anchor so clicking and using the shortcut land in the same spot,
-        // even on screens where Rune doesn't mount the sidebar button.
-        Popover.Toggle({
-            id: POPOVER,
-            anchorKey: anchor == null || anchor === SIDEBAR_TRIGGER ? SHORTCUT_ANCHOR : anchor,
-            triggerKey: anchor ?? undefined,
-            side: "bottom",
-            align: "end",
-            gap: 6,
-        });
+        // Only a press anchors to the sidebar edge: a press can only come from a button that is
+        // mounted, so its edge box is on screen. A shortcut has no such proof and the contract
+        // exposes no navigation-sidebar visibility query, so it always uses the always-drawn
+        // overlay anchor. That anchor is safe whether the sidebar is shown, collapsed, or gone.
+        const pressedButton = anchor === SIDEBAR_TRIGGER;
+        if (pressedButton) {
+            Popover.Toggle({
+                id: POPOVER,
+                // The header slot's trailing edge, not the button's own right edge (32 pt in,
+                // which would open over the list). Not a confirmed divider position: the
+                // contract exposes no sidebar width, so the gap is the same one the other
+                // placements use.
+                anchorKey: SIDEBAR_EDGE,
+                triggerKey: SIDEBAR_TRIGGER,
+                side: "right",
+                align: "start",
+                gap: 6,
+            });
+        } else {
+            // The sidebar placement keeps its room for the reply card on the list's right, so the
+            // shortcut's popover starts at its anchor's top-left rather than ending at it; the
+            // list then begins at the anchor and the room extends away from the sidebar. The
+            // layout decides this, not whether the button currently shows: a hidden button keeps
+            // the sidebar layout, and the shortcut still opens from its always-drawn anchor.
+            Popover.Toggle({
+                id: POPOVER,
+                anchorKey: anchor == null ? SHORTCUT_ANCHOR : anchor,
+                triggerKey: anchor ?? undefined,
+                side: "bottom",
+                align: buttonPosition.Get() === "sidebar" ? "start" : "end",
+                gap: 6,
+            });
+        }
         if (opening) {
             tick();
             task.defer(function () {
@@ -876,7 +907,9 @@ module.exports = plugin.defineWindow(function (ctx) {
             const current = Sessions.Routed();
             const h = hover.shown(hoverState);
             const q = query();
-            const version = changed.Version() + ":" + (current ? current.id : "") + ":" + q + ":" + (h || "") + ":" + Theme.Current().id + ":" + Theme.IsDark() + ":" + I18n.Locale().id;
+            // The layout decides which side keeps the reply card's room, so it is part of the memo.
+            const sidebar = buttonPosition.Get() === "sidebar";
+            const version = changed.Version() + ":" + (current ? current.id : "") + ":" + q + ":" + (h || "") + ":" + Theme.Current().id + ":" + Theme.IsDark() + ":" + I18n.Locale().id + ":" + (sidebar ? "sidebar" : "");
             return v.Memo("inbox", version, function () {
                 return view.render(v, {
                     I18n: I18n,
@@ -885,6 +918,8 @@ module.exports = plugin.defineWindow(function (ctx) {
                     query: q,
                     filter: filter,
                     hovered: h,
+                    // Which side keeps the reply card's room, for this placement.
+                    sidebar: sidebar,
                     serverName: serverName,
                     open: open,
                     hover: function (e, entered) {
@@ -1121,23 +1156,33 @@ module.exports = plugin.defineWindow(function (ctx) {
                 ]));
             }
             // The memo keys its root, so the button's own key sits a level down.
-            return ui.row({}, [
-                ui.row({
-                    key: key,
-                    role: "button",
-                    w: BUTTON_W,
-                    h: BUTTON_H,
-                    radius: 6,
-                    hover: "surface-hover",
-                    press: "surface-press",
-                    hoverTransition: "instant",
-                    selected: open,
-                    label: title,
-                    help: help,
-                    onPress: view.Handler(function () {
-                        toggle(key);
-                    }),
-                }, kids),
+            const inner = ui.row({
+                key: key,
+                role: "button",
+                w: BUTTON_W,
+                h: BUTTON_H,
+                radius: 6,
+                hover: "surface-hover",
+                press: "surface-press",
+                hoverTransition: "instant",
+                selected: open,
+                label: title,
+                help: help,
+                onPress: view.Handler(function () {
+                    toggle(key);
+                }),
+            }, kids);
+            if (key !== SIDEBAR_TRIGGER) {
+                return ui.row({}, [inner]);
+            }
+            // A press anchors to this box, on the button's own trailing edge. The row is exactly
+            // the button's width: a full-width row would claim the whole shared sidebar-header
+            // group and push the next contribution (another plugin's button) under the app's
+            // own toggle. Pinned, so it takes no room and leaves the button unchanged. This is
+            // not a confirmed divider position: the contract exposes no sidebar width.
+            return ui.row({ w: BUTTON_W, h: BUTTON_H }, [
+                inner,
+                ui.box({ key: SIDEBAR_EDGE, pin: { top: 0, right: 0 }, w: 1, h: BUTTON_H }),
             ]);
         });
     }
