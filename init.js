@@ -1108,7 +1108,7 @@ module.exports = plugin.defineWindow(function (ctx) {
             changed.Version();
             const count = sections.needs.length;
             return {
-                label: count > 0 ? String(count) : "",
+                label: count > 0 ? String(count) : I18n.T("inbox"),
                 title: I18n.T("pill.title", { count: count, working: sections.working.length }),
                 icon: "inbox",
             };
