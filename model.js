@@ -36,9 +36,20 @@ function firstSet(...values) {
     return 0;
 }
 
-// An archived or deleted session of the app's own server, as far as the last read knows.
+// An archived or deleted session of the app's own server, as far as the last read and the
+// server's own archive events know. An event's explicit state wins over a stale read, the read's
+// clock slack for a new session, and a partial page.
 function gone(s, live) {
-    if (live == null || s.serverId !== "local" || live.ids[s.id]) {
+    if (live == null || s.serverId !== "local") {
+        return false;
+    }
+    if (live.archived && live.archived[s.id]) {
+        return true;
+    }
+    if (live.unarchived && live.unarchived[s.id]) {
+        return false;
+    }
+    if (live.ids == null || live.ids[s.id]) {
         return false;
     }
     // Made after the read (a little slack for the server's clock).
@@ -72,13 +83,40 @@ function sections(list, extra) {
         return cur;
     }
 
+    // Whether the session or a known ancestor is archived or deleted. A gone child or ancestor
+    // contributes nothing to its family's state.
+    function goneChain(s) {
+        let cur = s;
+        for (let i = 0; i <= 32; i++) {
+            if (gone(cur, extra.live)) {
+                return true;
+            }
+            if (i === 32) {
+                return false;
+            }
+            const parent = cur.parentId;
+            if (parent == null) {
+                return false;
+            }
+            const up = byUid[uid(cur.serverId, parent)];
+            if (up == null) {
+                return false;
+            }
+            cur = up;
+        }
+        return false;
+    }
+
     const families = {};
     const order = [];
     for (const s of list) {
+        if (goneChain(s)) {
+            continue;
+        }
         const root = rootOf(s);
         // A subagent whose root the app doesn't hold has no row of its own; an archived or
         // deleted session has none either.
-        if (root.parentId == null && !gone(root, extra.live)) {
+        if (root.parentId == null) {
             const key = uid(root.serverId, root.id);
             let f = families[key];
             if (f == null) {
@@ -220,6 +258,7 @@ function matches(e, query) {
 module.exports = {
     empty: empty,
     emptyExtra: emptyExtra,
+    gone: gone,
     sections: sections,
     digest: digest,
     folder: folder,

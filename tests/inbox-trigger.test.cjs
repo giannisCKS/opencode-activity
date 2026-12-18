@@ -23,6 +23,8 @@ const STAGE = path.resolve(__dirname, "..");
 const PLUGIN = STAGE;
 const INIT = path.join(PLUGIN, "init.js");
 const NOW = 1765000000000;
+const model = require(path.join(PLUGIN, "model.js"));
+const recorded = { envs: [] };
 
 // ---------------------------------------------------------------------------------------------
 // Stubs
@@ -83,8 +85,11 @@ Module._load = function (request, parent, isMain) {
         return require(path.join(PLUGIN, "model.js"));
     }
     if (request === "@self/view") {
-        // The popover's own view is not under test here.
-        return { render: function () { return null; }, key: function () { return "k"; } };
+        // The popover's own view is not under test here; record the environment it is handed.
+        return {
+            render: function (_v, env) { recorded.envs.push(env); return null; },
+            key: function () { return "k"; },
+        };
     }
     if (request === "@self/hover") {
         return require(path.join(PLUGIN, "hover.js"));
@@ -226,6 +231,9 @@ function boot(options) {
         view: null,
         sessions: o.sessions ? o.sessions.slice() : [],
         sessionsChanged: signal(),
+        requests: [],
+        events: Object.create(null),
+        respond: o.respond || null,
     };
     const popover = {
         open: o.open === true,
@@ -259,16 +267,41 @@ function boot(options) {
     const services = {
         Sessions: {
             List: function () { return h.sessions; },
-            Get: function () { return undefined; },
+            Get: function (id) {
+                if (typeof o.get === "function") {
+                    return o.get(id);
+                }
+                for (const s of h.sessions) {
+                    if (s && s.id === id && s.serverId === "local") {
+                        return s;
+                    }
+                }
+                for (const s of h.sessions) {
+                    if (s && s.id === id) {
+                        return s;
+                    }
+                }
+                return undefined;
+            },
             Routed: function () { return null; },
             Changed: h.sessionsChanged,
             RoutedChanged: signal(),
         },
         Servers: { List: function () { return []; }, Changed: signal() },
         Server: {
-            RequestAsync: async function () { return { ok: false, status: 500, json: null }; },
+            RequestAsync: async function (method, path, body) {
+                h.requests.push({ method: method, path: path, body: body });
+                return h.respond ? h.respond(method, path, body) : { ok: false, status: 500, json: null };
+            },
             EncodeUri: function (s) { return encodeURIComponent(s); },
-            OnEvent: function () { return { Connect: function () { return { Disconnect: function () {} }; } }; },
+            OnEvent: function (name) {
+                return {
+                    Connect: function (fn) {
+                        (h.events[name] || (h.events[name] = [])).push(fn);
+                        return { Disconnect: function () {} };
+                    },
+                };
+            },
         },
         Popover: popover,
         Tabs: { Open: function () { return null; } },
@@ -1185,4 +1218,663 @@ test("the session header keeps its original 1 pt glyph inset in empty, compact a
     assert.equal(head.children[0].props.pin.left, 1);
     assert.equal(badge(counted, HEADER_KEY).props.pin.right, 2);
     assert.equal(head.children.length, 2);
+});
+
+// Let deferred reads and event handlers finish.
+async function settle(h) {
+    await tick();
+    await tick();
+    await tick();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Archived sessions: family aggregation, pending owners, and live archive events
+
+function modelSession(id, over) {
+    return Object.assign({
+        id: id,
+        serverId: "local",
+        status: "idle",
+        busy: false,
+        created: NOW - 200000,
+        updated: NOW - 100000,
+        title: "Session " + id,
+        directory: "/work/alpha",
+        location: { directory: "/work/alpha" },
+    }, over || {});
+}
+
+function liveOf(ids, over) {
+    const map = Object.create(null);
+    for (const id of ids) {
+        map[id] = true;
+    }
+    return Object.assign({
+        ids: map,
+        at: NOW,
+        complete: true,
+        cutoff: NOW - 100000,
+        archived: Object.create(null),
+        unarchived: Object.create(null),
+    }, over || {});
+}
+
+function extraOf(live) {
+    const extra = model.emptyExtra();
+    extra.live = live;
+    return extra;
+}
+
+function idsOf(entries) {
+    return entries.map(function (e) { return e.session.id; });
+}
+
+test("an archived child's busy or blocked state no longer reaches its live root", function () {
+    const root = modelSession("root", { status: "idle", updated: NOW - 100000 });
+    const busyChild = modelSession("busy", { parentId: "root", status: "busy", busy: true, updated: NOW - 90000 });
+    const blockedChild = modelSession("blocked", { parentId: "root", status: "waiting-permission", updated: NOW - 80000 });
+    const sec = model.sections([root, busyChild, blockedChild], extraOf(liveOf(["root"])));
+    assert.deepEqual(sec.needs, []);
+    assert.deepEqual(sec.working, []);
+    assert.deepEqual(idsOf(sec.recent), ["root"]);
+});
+
+test("a live descendant under an archived ancestor is excluded from its family", function () {
+    const root = modelSession("root", { status: "idle" });
+    const mid = modelSession("mid", { parentId: "root", status: "idle" });
+    const leaf = modelSession("leaf", { parentId: "mid", status: "waiting-permission" });
+    const sec = model.sections([root, mid, leaf], extraOf(liveOf(["root", "leaf"])));
+    assert.deepEqual(sec.needs, []);
+    assert.deepEqual(idsOf(sec.recent), ["root"]);
+});
+
+test("an archived root hides its whole family even when a child is still live", function () {
+    const root = modelSession("root", { status: "idle" });
+    const child = modelSession("child", { parentId: "root", status: "busy", busy: true });
+    const sec = model.sections([root, child], extraOf(liveOf(["child"])));
+    assert.deepEqual(sec.needs, []);
+    assert.deepEqual(sec.working, []);
+    assert.deepEqual(sec.recent, []);
+});
+
+test("archive and unarchive overrides beat stale reads, recent grace and partial lists", function () {
+    const fresh = modelSession("fresh", { created: NOW - 1000, updated: NOW - 500 });
+    const old = modelSession("old", { created: NOW - 500000, updated: NOW - 400000 });
+
+    // A complete read omits fresh, but it is inside the 5s clock slack: only the override hides it.
+    let live = liveOf([], { archived: Object.assign(Object.create(null), { fresh: true }) });
+    assert.deepEqual(model.sections([fresh], extraOf(live)).recent, []);
+
+    // A partial read's cutoff is above old.updated: only the override hides it.
+    live = liveOf([], { complete: false, cutoff: NOW - 300000, archived: Object.assign(Object.create(null), { old: true }) });
+    assert.deepEqual(model.sections([old], extraOf(live)).recent, []);
+
+    // A stale read still lists old, but the restore event shows it.
+    live = liveOf(["old"], { unarchived: Object.assign(Object.create(null), { old: true }) });
+    assert.deepEqual(idsOf(model.sections([old], extraOf(live)).recent), ["old"]);
+
+    // A stale read still lists old, but the archive event hides it.
+    live = liveOf(["old"], { archived: Object.assign(Object.create(null), { old: true }) });
+    assert.deepEqual(model.sections([old], extraOf(live)).recent, []);
+});
+
+test("local archive state never hides a remote session with the same id", function () {
+    const local = modelSession("same", { status: "waiting-permission" });
+    const remote = modelSession("same", { serverId: "remote", status: "waiting-permission" });
+    const live = liveOf([], { archived: Object.assign(Object.create(null), { same: true }) });
+    const sec = model.sections([local, remote], extraOf(live));
+    assert.deepEqual(sec.needs.map(function (e) { return e.session.serverId; }), ["remote"]);
+});
+
+function fire(h, name, event) {
+    for (const fn of h.events[name] || []) {
+        fn(event);
+    }
+}
+
+function liveReads(h) {
+    return h.requests.filter(function (r) {
+        return r.method === "GET" && r.path.indexOf("local:/api/session?") === 0;
+    }).length;
+}
+
+function sectionsOf(h) {
+    recorded.envs.length = 0;
+    const spec = h.popovers.find(function (p) { return p.id === "inbox"; });
+    const fakeView = {
+        Memo: function (_key, _version, build) { return build(); },
+        Handler: function (fn) { return fn; },
+        key: function () { return "k"; },
+    };
+    spec.render(fakeView, {});
+    assert.ok(recorded.envs.length > 0, "the popover rendered its sections");
+    return recorded.envs[recorded.envs.length - 1].sections;
+}
+
+function liveRespond(live, over) {
+    const answers = over || {};
+    return function (method, path) {
+        if (method === "GET" && path.indexOf("local:/api/session?") === 0) {
+            return { ok: true, status: 200, json: { data: live } };
+        }
+        if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+            return { ok: true, status: 200, json: { data: answers.permissions || [] } };
+        }
+        if (method === "GET" && path.indexOf("local:/api/form") === 0) {
+            return { ok: true, status: 200, json: { data: answers.forms || [] } };
+        }
+        return { ok: false, status: 500, json: null };
+    };
+}
+
+function deferred() {
+    let resolve;
+    const promise = new Promise(function (r) { resolve = r; });
+    return { promise: promise, resolve: resolve };
+}
+
+test("pending permissions and forms for archived owners are skipped before claiming a live root", async function () {
+    const rootA = modelSession("root_a", { status: "idle" });
+    const liveChildA = modelSession("live_a", { parentId: "root_a", status: "idle" });
+    const archChildA = modelSession("arch_a", { parentId: "root_a", status: "idle" });
+    const rootB = modelSession("root_b", { status: "idle" });
+    const liveChildB = modelSession("live_b", { parentId: "root_b", status: "idle" });
+    const archChildB = modelSession("arch_b", { parentId: "root_b", status: "idle" });
+    const h = await booted({
+        sessions: [rootA, liveChildA, archChildA, rootB, liveChildB, archChildB],
+        position: "header",
+        respond: liveRespond([rootA, liveChildA, rootB, liveChildB], {
+            permissions: [
+                { id: "perm_arch", sessionID: "arch_a", action: "write", resources: ["a"] },
+                { id: "perm_live", sessionID: "live_a", action: "read", resources: ["b"] },
+            ],
+            forms: [
+                { id: "form_arch", sessionID: "arch_b", title: "Archived form", fields: [{ key: "q", type: "text" }] },
+                { id: "form_live", sessionID: "live_b", title: "Live form", fields: [{ key: "q", type: "text" }] },
+            ],
+        }),
+    });
+    await settle(h);
+    const sec = sectionsOf(h);
+    const byRoot = Object.create(null);
+    for (const e of sec.needs) {
+        byRoot[e.session.id] = e.blocked && e.blocked.id;
+    }
+    assert.equal(byRoot.root_a, "perm_live");
+    assert.equal(byRoot.root_b, "form_live");
+});
+
+test("a pending request for an owner the read cannot classify is preserved on its root", async function () {
+    const root = modelSession("root", { status: "idle" });
+    const recent = modelSession("recent", { parentId: "root", status: "idle", created: NOW - 1000, updated: NOW - 500 });
+    const h = await booted({
+        sessions: [root, recent],
+        position: "header",
+        respond: liveRespond([root], {
+            permissions: [{ id: "perm_recent", sessionID: "recent", action: "read", resources: ["b"] }],
+        }),
+    });
+    await settle(h);
+    const sec = sectionsOf(h);
+    assert.equal(sec.needs.length, 1);
+    assert.equal(sec.needs[0].session.id, "root");
+    assert.equal(sec.needs[0].blocked.id, "perm_recent");
+});
+
+test("session.unarchived restores immediately and survives a stale read", async function () {
+    const s = session("ses_a", "waiting-permission");
+    s.created = NOW - 100000;
+    s.updated = NOW - 50000;
+    const h = await booted({
+        sessions: [s],
+        position: "header",
+        respond: liveRespond([]),
+    });
+    await settle(h);
+    const label = function () {
+        return button(renderSlot(h, "header-trigger", { sessionId: "ses_a" }), HEADER_KEY).props.label;
+    };
+    assert.equal(label(), "Inbox: 0 to catch up, 0 working");
+
+    // A read that started before the restore event will answer with the stale archived list.
+    const stale = deferred();
+    let held = false;
+    h.respond = function (method, path) {
+        if (method === "GET" && path.indexOf("local:/api/session?") === 0 && !held) {
+            held = true;
+            return stale.promise;
+        }
+        return liveRespond([])(method, path);
+    };
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: {} });
+    await tick();
+    assert.equal(held, true, "the stale read is in flight");
+
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "ses_a" } });
+    assert.equal(label(), "Inbox: 1 to catch up, 0 working", "restored before the read answers");
+
+    stale.resolve({ ok: true, status: 200, json: { data: [] } });
+    await settle(h);
+    assert.equal(label(), "Inbox: 1 to catch up, 0 working", "restored through the stale read");
+});
+
+test("session.archived hides immediately through stale reads, recent grace and a partial list", async function () {
+    const staleSession = session("ses_stale", "waiting-permission");
+    staleSession.created = NOW - 100000;
+    staleSession.updated = NOW - 50000;
+    const h = await booted({
+        sessions: [staleSession],
+        position: "header",
+        respond: liveRespond([staleSession]),
+    });
+    await settle(h);
+    const label = function () {
+        return button(renderSlot(h, "header-trigger", { sessionId: "ses_stale" }), HEADER_KEY).props.label;
+    };
+    assert.equal(label(), "Inbox: 1 to catch up, 0 working");
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "ses_stale" } });
+    assert.equal(label(), "Inbox: 0 to catch up, 0 working", "hidden before the read answers");
+    await settle(h);
+    assert.equal(label(), "Inbox: 0 to catch up, 0 working", "hidden through the stale read");
+
+    // A new session inside the read's clock slack and an old session below a partial page's cutoff
+    // would both look live without the event's explicit archive state. 500 rows make the read
+    // partial; their oldest updated time is the cutoff, above old.updated.
+    const fresh = session("ses_fresh", "waiting-permission");
+    fresh.created = NOW - 1000;
+    fresh.updated = NOW - 500;
+    const old = session("ses_old", "waiting-permission");
+    old.created = NOW - 500000;
+    old.updated = NOW - 400000;
+    const fillers = [];
+    for (let i = 0; i < 500; i++) {
+        fillers.push({ id: "filler_" + i, parentID: null, time: { created: NOW - 600000, updated: NOW - 300000 } });
+    }
+    const h2 = await booted({
+        sessions: [fresh, old],
+        position: "header",
+        respond: liveRespond(fillers),
+    });
+    await settle(h2);
+    const label2 = function () {
+        return button(renderSlot(h2, "header-trigger", { sessionId: "ses_fresh" }), HEADER_KEY).props.label;
+    };
+    // fresh is inside the 5s grace and old is below the partial cutoff: both show before the event.
+    assert.equal(label2(), "Inbox: 2 to catch up, 0 working");
+    fire(h2, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "ses_fresh" } });
+    fire(h2, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "ses_old" } });
+    assert.equal(label2(), "Inbox: 0 to catch up, 0 working");
+    await settle(h2);
+    assert.equal(label2(), "Inbox: 0 to catch up, 0 working");
+});
+
+test("only exact local archive events change state and never leak across servers", async function () {
+    const local = session("ses_same", "waiting-permission");
+    local.created = NOW - 100000;
+    local.updated = NOW - 50000;
+    const remote = session("ses_same", "waiting-permission");
+    remote.serverId = "remote";
+    remote.created = NOW - 100000;
+    remote.updated = NOW - 50000;
+    const h = await booted({
+        sessions: [local, remote],
+        position: "header",
+        respond: liveRespond([local]),
+    });
+    await settle(h);
+    const label = function () {
+        return button(renderSlot(h, "header-trigger", { sessionId: "ses_same" }), HEADER_KEY).props.label;
+    };
+    assert.equal(label(), "Inbox: 2 to catch up, 0 working");
+
+    const readsBefore = liveReads(h);
+    const invalid = [
+        { type: "session.archived.extra", serverId: "local", data: { sessionID: "ses_same" } },
+        { type: "session.archivedx", serverId: "local", data: { sessionID: "ses_same" } },
+        { type: "session.unarchived.extra", serverId: "local", data: { sessionID: "ses_same" } },
+        { type: "session.archived", serverId: "remote", data: { sessionID: "ses_same" } },
+        { type: "session.archived", serverId: undefined, data: { sessionID: "ses_same" } },
+        { type: "session.archived", serverId: "local", data: { sessionID: "" } },
+        { type: "session.archived", serverId: "local", data: { sessionID: 7 } },
+        { type: "session.archived", serverId: "local", data: null },
+        { type: "session.archived", serverId: "local" },
+        null,
+    ];
+    for (const event of invalid) {
+        fire(h, "session.archived", event);
+        fire(h, "session.unarchived", event);
+    }
+    await settle(h);
+    assert.equal(label(), "Inbox: 2 to catch up, 0 working");
+    assert.equal(liveReads(h), readsBefore, "invalid events do not trigger a read");
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "ses_same" } });
+    assert.equal(label(), "Inbox: 1 to catch up, 0 working", "the local session hides, the remote one stays");
+    await settle(h);
+    assert.equal(label(), "Inbox: 1 to catch up, 0 working", "a stale local read does not bring it back");
+
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "ses_same" } });
+    assert.equal(label(), "Inbox: 2 to catch up, 0 working");
+    fire(h, "session.archived", { type: "session.archived", serverId: "remote", data: { sessionID: "ses_same" } });
+    assert.equal(label(), "Inbox: 2 to catch up, 0 working", "a remote archive event never hides the local session");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Cycle 1 review regressions: pending owner chains, stale pending publishes, and reconciliation
+
+test("a pending request under an archived intermediate never claims its live root, even when Get returns a remote collision", async function () {
+    const root = modelSession("root", { status: "idle" });
+    const mid = modelSession("mid", { parentId: "root", status: "idle" });
+    const leaf = modelSession("leaf", { parentId: "mid", status: "idle" });
+    const h = await booted({
+        sessions: [root, mid, leaf],
+        position: "header",
+        get: function (id) {
+            if (id === "mid" || id === "leaf") {
+                return { id: id, serverId: "remote", parentId: null };
+            }
+            return undefined;
+        },
+        respond: liveRespond([root, leaf], {
+            permissions: [{ id: "perm_leaf", sessionID: "leaf", action: "write", resources: ["a"] }],
+        }),
+    });
+    await settle(h);
+    const sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, []);
+    assert.deepEqual(idsOf(sec.recent), ["root"]);
+});
+
+test("archiving an intermediate drops its already published descendant pending request at once", async function () {
+    const root = modelSession("root", { status: "idle" });
+    const mid = modelSession("mid", { parentId: "root", status: "idle" });
+    const leaf = modelSession("leaf", { parentId: "mid", status: "idle" });
+    const h = await booted({
+        sessions: [root, mid, leaf],
+        position: "header",
+        respond: liveRespond([root, mid, leaf], {
+            permissions: [{ id: "perm_leaf", sessionID: "leaf", action: "write", resources: ["a"] }],
+        }),
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    assert.equal(sec.needs.length, 1);
+    assert.equal(sec.needs[0].blocked.id, "perm_leaf");
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "mid" } });
+    sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, []);
+    assert.deepEqual(idsOf(sec.recent), ["root"]);
+});
+
+test("an archive event while forms are deferred cannot republish a permission collected before it", async function () {
+    const root = modelSession("root", { status: "idle" });
+    const child = modelSession("child", { parentId: "root", status: "idle" });
+    const forms = deferred();
+    let formsAsked = false;
+    const h = await booted({
+        sessions: [root, child],
+        position: "header",
+        respond: function (method, path) {
+            if (method === "GET" && path.indexOf("local:/api/session?") === 0) {
+                return { ok: true, status: 200, json: { data: [root, child] } };
+            }
+            if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+                return { ok: true, status: 200, json: { data: [{ id: "perm_child", sessionID: "child", action: "write", resources: ["a"] }] } };
+            }
+            if (method === "GET" && path.indexOf("local:/api/form") === 0) {
+                formsAsked = true;
+                return forms.promise;
+            }
+            return { ok: false, status: 500, json: null };
+        },
+    });
+    await settle(h);
+    assert.equal(formsAsked, true, "the read is waiting on forms after collecting the permission");
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "child" } });
+    forms.resolve({ ok: true, status: 200, json: { data: [] } });
+    // Let the deferred read finish before its event-triggered follow-up read can run.
+    for (let i = 0; i < 8; i++) {
+        await Promise.resolve();
+    }
+    assert.deepEqual(sectionsOf(h).needs, []);
+});
+
+test("a missed restore reconciles after the first contradictory authoritative read", async function () {
+    const s = session("ses_a", "waiting-permission");
+    s.created = NOW - 100000;
+    s.updated = NOW - 50000;
+    const h = await booted({
+        sessions: [s],
+        position: "header",
+        respond: liveRespond([s]),
+    });
+    await settle(h);
+    const label = function () {
+        return button(renderSlot(h, "header-trigger", { sessionId: "ses_a" }), HEADER_KEY).props.label;
+    };
+    assert.equal(label(), "Inbox: 1 to catch up, 0 working");
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "ses_a" } });
+    assert.equal(label(), "Inbox: 0 to catch up, 0 working");
+
+    // The first authoritative read lists it again: grace keeps the override.
+    await settle(h);
+    assert.equal(label(), "Inbox: 0 to catch up, 0 working");
+
+    // The next authoritative read still lists it: reconcile the missed restore.
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: {} });
+    await settle(h);
+    assert.equal(label(), "Inbox: 1 to catch up, 0 working");
+});
+
+test("restore then delete hides at once, and partial omission is not proof of deletion", async function () {
+    const s = session("ses_a", "waiting-permission");
+    s.created = NOW - 100000;
+    s.updated = NOW - 50000;
+    const h = await booted({
+        sessions: [s],
+        position: "header",
+        respond: liveRespond([]),
+    });
+    await settle(h);
+    const label = function () {
+        return button(renderSlot(h, "header-trigger", { sessionId: "ses_a" }), HEADER_KEY).props.label;
+    };
+    assert.equal(label(), "Inbox: 0 to catch up, 0 working");
+
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "ses_a" } });
+    assert.equal(label(), "Inbox: 1 to catch up, 0 working");
+
+    const fillers = [];
+    for (let i = 0; i < 500; i++) {
+        fillers.push({ id: "filler_" + i, parentID: null, time: { created: NOW - 600000, updated: NOW - 300000 } });
+    }
+    h.respond = liveRespond(fillers);
+    for (let i = 0; i < 2; i++) {
+        fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: {} });
+        await settle(h);
+        assert.equal(label(), "Inbox: 1 to catch up, 0 working", "a partial omission does not reconcile the restore");
+    }
+
+    fire(h, "session.deleted", { type: "session.deleted", serverId: "local", data: { sessionID: "ses_a" } });
+    assert.equal(label(), "Inbox: 0 to catch up, 0 working");
+    await settle(h);
+    assert.equal(label(), "Inbox: 0 to catch up, 0 working");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Cycle 2 review regression: server-only ancestry in the published pending snapshot
+
+test("archiving an app-unheld intermediate drops its published descendant request at once", async function () {
+    const root = session("root", "idle");
+    root.created = NOW - 200000;
+    root.updated = NOW - 100000;
+    // Only the root is held by the app; mid and leaf exist only in the server's live page.
+    const mid = { id: "mid", parentID: "root", time: { created: NOW - 190000, updated: NOW - 90000 }, location: { directory: "/work/alpha" } };
+    const leaf = { id: "leaf", parentID: "mid", time: { created: NOW - 180000, updated: NOW - 80000 }, location: { directory: "/work/alpha" } };
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root, mid, leaf], {
+            permissions: [{ id: "perm_leaf", sessionID: "leaf", action: "write", resources: ["a"] }],
+        }),
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    assert.equal(sec.needs.length, 1);
+    assert.equal(sec.needs[0].session.id, "root");
+    assert.equal(sec.needs[0].blocked.id, "perm_leaf");
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "mid" } });
+    sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, []);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Cycle 3 review regressions: 32-edge cap checks the endpoint and pending roots fail closed
+
+function modelChain(edges, rootArchived) {
+    const list = [];
+    for (let i = 0; i <= edges; i++) {
+        list.push(modelSession("n" + i, {
+            parentId: i === edges ? undefined : "n" + (i + 1),
+            status: i === 0 ? "waiting-permission" : "idle",
+        }));
+    }
+    const ids = [];
+    for (let i = 0; i <= edges; i++) {
+        if (!(rootArchived && i === edges)) {
+            ids.push("n" + i);
+        }
+    }
+    return { list: list, live: liveOf(ids) };
+}
+
+test("goneChain checks the endpoint across 31, 32 and 33 edge chains", function () {
+    for (const edges of [31, 32]) {
+        const liveChain = modelChain(edges, false);
+        const liveSec = model.sections(liveChain.list, extraOf(liveChain.live));
+        assert.deepEqual(idsOf(liveSec.needs), ["n" + edges], "live root at " + edges + " edges");
+
+        const archChain = modelChain(edges, true);
+        const archSec = model.sections(archChain.list, extraOf(archChain.live));
+        assert.deepEqual(archSec.needs, [], "archived root at " + edges + " edges");
+        assert.deepEqual(archSec.working, []);
+    }
+
+    const live33 = modelChain(33, false);
+    assert.deepEqual(model.sections(live33.list, extraOf(live33.live)).needs, [], "33-edge chain is beyond the cap");
+    const arch33 = modelChain(33, true);
+    assert.deepEqual(model.sections(arch33.list, extraOf(arch33.live)).needs, []);
+});
+
+test("a cyclic model family is never listed", function () {
+    const a = modelSession("cy_a", { parentId: "cy_b", status: "waiting-permission" });
+    const b = modelSession("cy_b", { parentId: "cy_a", status: "idle" });
+    const sec = model.sections([a, b], extraOf(liveOf(["cy_a", "cy_b"])));
+    assert.deepEqual(sec.needs, []);
+    assert.deepEqual(sec.working, []);
+    assert.deepEqual(sec.recent, []);
+});
+
+function serverNode(id, parentID, updated) {
+    return {
+        id: id,
+        parentID: parentID,
+        time: { created: NOW - 400000, updated: updated == null ? NOW - 100000 : updated },
+        location: { directory: "/work/alpha" },
+    };
+}
+
+function serverChain(edges, rootIncluded) {
+    const nodes = [];
+    for (let i = 0; i <= edges; i++) {
+        const id = "n" + i;
+        const parentID = i === edges ? null : "n" + (i + 1);
+        if (!rootIncluded && i === edges) {
+            continue;
+        }
+        nodes.push(serverNode(id, parentID));
+    }
+    return nodes;
+}
+
+function rootDirSession() {
+    return modelSession("root_dir", { status: "idle", directory: "/work/alpha", location: { directory: "/work/alpha" } });
+}
+
+test("pending claims roots at 31 and 32 edges, rejects archived endpoints, 33 edges and cycles, and keeps missing parents", async function () {
+    for (const edges of [31, 32]) {
+        const root = modelSession("n" + edges, { status: "idle" });
+        const live = [rootDirSession()].concat(serverChain(edges, true));
+        const h = await booted({
+            sessions: [rootDirSession(), root],
+            position: "header",
+            respond: liveRespond(live, {
+                permissions: [{ id: "perm_leaf", sessionID: "n0", action: "write", resources: ["a"] }],
+            }),
+        });
+        await settle(h);
+        const sec = sectionsOf(h);
+        assert.equal(sec.needs.length, 1, "live root at " + edges + " edges");
+        assert.equal(sec.needs[0].session.id, "n" + edges);
+        assert.equal(sec.needs[0].blocked.id, "perm_leaf");
+
+        const archived = [rootDirSession()].concat(serverChain(edges, false));
+        const h2 = await booted({
+            sessions: [rootDirSession(), root],
+            position: "header",
+            respond: liveRespond(archived, {
+                permissions: [{ id: "perm_leaf", sessionID: "n0", action: "write", resources: ["a"] }],
+            }),
+        });
+        await settle(h2);
+        assert.deepEqual(sectionsOf(h2).needs, [], "archived root at " + edges + " edges");
+    }
+
+    // 33 edges: rootOf must reject instead of claiming the intermediate n32 slot.
+    const middleRoot = modelSession("n32", { status: "idle" });
+    const h33 = await booted({
+        sessions: [rootDirSession(), middleRoot],
+        position: "header",
+        respond: liveRespond([rootDirSession()].concat(serverChain(33, true)), {
+            permissions: [{ id: "perm_leaf", sessionID: "n0", action: "write", resources: ["a"] }],
+        }),
+    });
+    await settle(h33);
+    assert.deepEqual(sectionsOf(h33).needs, [], "33-edge pending request is unresolved");
+
+    // A cycle must reject instead of claiming a cycle node slot.
+    const cycleRoot = modelSession("cy_a", { status: "idle" });
+    const hCycle = await booted({
+        sessions: [rootDirSession(), cycleRoot],
+        position: "header",
+        respond: liveRespond([
+            rootDirSession(),
+            serverNode("cy_a", "cy_b"),
+            serverNode("cy_b", "cy_a"),
+        ], {
+            permissions: [{ id: "perm_cycle", sessionID: "cy_a", action: "write", resources: ["a"] }],
+        }),
+    });
+    await settle(hCycle);
+    assert.deepEqual(sectionsOf(hCycle).needs, [], "cyclic pending request is unresolved");
+
+    // A session with no parent link still claims its own root slot, as before.
+    const lonely = modelSession("lonely", { status: "idle" });
+    const hMissing = await booted({
+        sessions: [rootDirSession(), lonely],
+        position: "header",
+        respond: liveRespond([rootDirSession(), serverNode("lonely", null)], {
+            permissions: [{ id: "perm_lonely", sessionID: "lonely", action: "write", resources: ["a"] }],
+        }),
+    });
+    await settle(hMissing);
+    const missingSec = sectionsOf(hMissing);
+    assert.equal(missingSec.needs.length, 1);
+    assert.equal(missingSec.needs[0].session.id, "lonely");
+    assert.equal(missingSec.needs[0].blocked.id, "perm_lonely");
 });

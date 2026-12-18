@@ -127,6 +127,20 @@ module.exports = plugin.defineWindow(function (ctx) {
 
     let sections = model.empty();
     const extra = model.emptyExtra();
+    // Archive state learned from the local server's own events, applied on top of every read so
+    // an archive or restore shows at once through a stale read, a new session's clock slack, or a
+    // partial page. Before the first read, unknown sessions are not treated as gone.
+    const archivedIds = dict();
+    const unarchivedIds = dict();
+    let liveSeq = 0;
+    extra.live = {
+        ids: dict(),
+        at: System.Now(),
+        complete: false,
+        cutoff: Infinity,
+        archived: archivedIds,
+        unarchived: unarchivedIds,
+    };
     // Requests answered from here, by id, with when: a read that began before the answer landed
     // still lists them, and mustn't put them back.
     const replied = dict();
@@ -216,6 +230,131 @@ module.exports = plugin.defineWindow(function (ctx) {
         return "?location%5Bdirectory%5D=" + Server.EncodeUri(directory);
     }
 
+    function recordOverride(map, other, id) {
+        liveSeq += 1;
+        map[id] = { seq: liveSeq, seen: 0 };
+        delete other[id];
+    }
+
+    // The app's own local sessions by id. Remote sessions with a colliding id are never included.
+    function localMap() {
+        const known = dict();
+        const held = Sessions.List({ server: "local" });
+        if (Array.isArray(held)) {
+            for (const s of held) {
+                if (s != null && typeof s === "object" && typeof s.id === "string" && s.serverId === "local") {
+                    known[s.id] = s;
+                }
+            }
+        }
+        return known;
+    }
+
+    // A local session by id, preferring the known local table over a remote Get collision.
+    function localSession(id, known) {
+        if (known && known[id]) {
+            return known[id];
+        }
+        const s = Sessions.Get(id);
+        if (s == null || (s.serverId != null && s.serverId !== "local")) {
+            return null;
+        }
+        return s;
+    }
+
+    // A known local session's own archive/deleted state.
+    function sessionGone(id, known) {
+        if (extra.live && extra.live.archived && extra.live.archived[id]) {
+            return true;
+        }
+        const s = localSession(id, known);
+        if (s == null) {
+            return false;
+        }
+        if (num(s.created) == null && num(s.updated) == null) {
+            return false;
+        }
+        const local = s.serverId === "local" ? s : {
+            id: id,
+            serverId: "local",
+            created: s.created,
+            updated: s.updated,
+        };
+        return model.gone(local, extra.live);
+    }
+
+    // A session's parent from the read's server map, else the app-held session's own parent.
+    function parentOf(id, known, parents) {
+        if (parents && typeof parents[id] === "string") {
+            return parents[id];
+        }
+        const s = localSession(id, known);
+        return s && s.parentId != null ? s.parentId : undefined;
+    }
+
+    // Whether a pending owner or any known local ancestor is archived/deleted.
+    function chainGone(id, known, parents) {
+        let cur = id;
+        const seen = dict();
+        for (let i = 0; i <= 32; i++) {
+            if (seen[cur]) {
+                return false;
+            }
+            seen[cur] = true;
+            if (sessionGone(cur, known)) {
+                return true;
+            }
+            if (i === 32) {
+                return false;
+            }
+            const parent = parentOf(cur, known, parents);
+            if (parent == null) {
+                return false;
+            }
+            cur = parent;
+        }
+        return false;
+    }
+
+    // Whether a pending owner is the archived session or one of its descendants.
+    function chainContains(id, target, known, parents) {
+        let cur = id;
+        const seen = dict();
+        for (let i = 0; i <= 32; i++) {
+            if (cur === target) {
+                return true;
+            }
+            if (seen[cur]) {
+                return false;
+            }
+            seen[cur] = true;
+            if (i === 32) {
+                return false;
+            }
+            const parent = parentOf(cur, known, parents);
+            if (parent == null) {
+                return false;
+            }
+            cur = parent;
+        }
+        return false;
+    }
+
+    function dropBlockedUnder(id) {
+        const roots = Object.keys(extra.blocked);
+        if (roots.length === 0) {
+            return;
+        }
+        const known = localMap();
+        const parents = extra.blockedParents;
+        for (const root of roots) {
+            const blocked = extra.blocked[root];
+            if (root === id || (blocked && blocked.sessionId && chainContains(blocked.sessionId, id, known, parents))) {
+                delete extra.blocked[root];
+            }
+        }
+    }
+
     // `permission.asked`'s request, as Rune's dock reads it: its message, else the action and what
     // it acts on, and the tool's arguments as `key: value` lines.
     function permissionOf(item) {
@@ -284,6 +423,7 @@ module.exports = plugin.defineWindow(function (ctx) {
 
     async function readOnce() {
         const at = System.Now();
+        const readSeq = liveSeq;
         const json = await get("/api/session?limit=" + READ_LIMIT + "&order=desc&archived=false");
         if (json == null || typeof json !== "object" || !Array.isArray(json.data)) {
             return;
@@ -303,25 +443,75 @@ module.exports = plugin.defineWindow(function (ctx) {
                 }
             }
         }
+        const complete = json.data.length < READ_LIMIT;
+        const known = localMap();
+
+        // Reconcile event overrides against reads begun after the event. A read begun before the
+        // event is stale for it; an authoritative contradiction gets one read of grace, and a
+        // partial omission is never proof.
+        for (const id of Object.keys(archivedIds)) {
+            const entry = archivedIds[id];
+            if (!entry || entry.seq > readSeq) {
+                continue;
+            }
+            if (ids[id]) {
+                if (entry.seen > 0) {
+                    delete archivedIds[id];
+                } else {
+                    entry.seen = 1;
+                }
+            }
+        }
+        for (const id of Object.keys(unarchivedIds)) {
+            const entry = unarchivedIds[id];
+            if (!entry || entry.seq > readSeq) {
+                continue;
+            }
+            if (ids[id]) {
+                delete unarchivedIds[id];
+            } else if (complete) {
+                const s = localSession(id, known);
+                if (s != null && num(s.created) != null && num(s.created) > at - 5000) {
+                    continue;
+                }
+                if (entry.seen > 0) {
+                    delete unarchivedIds[id];
+                } else {
+                    entry.seen = 1;
+                }
+            }
+        }
         extra.reads = reads;
-        extra.live = { ids: ids, at: at, complete: json.data.length < READ_LIMIT, cutoff: cutoff === Infinity ? 0 : cutoff };
+        extra.live = {
+            ids: ids,
+            at: at,
+            complete: complete,
+            cutoff: cutoff === Infinity ? 0 : cutoff,
+            archived: archivedIds,
+            unarchived: unarchivedIds,
+        };
         recompute();
 
-        // Up a session's parents to its family's root.
+        // Up a session's parents to its family's root; cycles and chains beyond 32 edges are
+        // unresolved rather than claiming an intermediate slot.
         function rootOf(id) {
             let cur = id;
-            for (let i = 0; i < 32; i++) {
-                let parent = parents[cur];
-                if (parent == null) {
-                    const s = Sessions.Get(cur);
-                    parent = s ? s.parentId : undefined;
+            const seen = dict();
+            for (let i = 0; i <= 32; i++) {
+                if (seen[cur]) {
+                    return null;
                 }
+                seen[cur] = true;
+                const parent = parentOf(cur, known, parents);
                 if (parent == null) {
                     return cur;
                 }
+                if (i === 32) {
+                    return null;
+                }
                 cur = parent;
             }
-            return cur;
+            return null;
         }
 
         // The folders to ask for pending questions and permissions: every folder a recent root
@@ -352,9 +542,9 @@ module.exports = plugin.defineWindow(function (ctx) {
                 const perms = await get("/api/permission/request" + location(dir));
                 if (perms != null && typeof perms === "object" && Array.isArray(perms.data)) {
                     for (const item of perms.data) {
-                        if (item != null && typeof item === "object" && typeof item.sessionID === "string") {
+                        if (item != null && typeof item === "object" && typeof item.sessionID === "string" && !chainGone(item.sessionID, known, parents)) {
                             const root = rootOf(item.sessionID);
-                            if (!replied[item.id] && !blocked[root]) {
+                            if (root != null && !replied[item.id] && !blocked[root]) {
                                 const entry = permissionOf(item);
                                 if (entry) {
                                     blocked[root] = entry;
@@ -366,9 +556,9 @@ module.exports = plugin.defineWindow(function (ctx) {
                 const forms = await get("/api/form" + location(dir));
                 if (forms != null && typeof forms === "object" && Array.isArray(forms.data)) {
                     for (const item of forms.data) {
-                        if (item != null && typeof item === "object" && typeof item.sessionID === "string") {
+                        if (item != null && typeof item === "object" && typeof item.sessionID === "string" && !chainGone(item.sessionID, known, parents)) {
                             const root = rootOf(item.sessionID);
-                            if (!replied[item.id] && !blocked[root]) {
+                            if (root != null && !replied[item.id] && !blocked[root]) {
                                 const entry = questionOf(item);
                                 if (entry) {
                                     blocked[root] = entry;
@@ -381,7 +571,17 @@ module.exports = plugin.defineWindow(function (ctx) {
                 // A folder that fails to answer leaves its sessions as the app reports them.
             }
         }));
-        extra.blocked = blocked;
+        // Revalidate before publishing: an archive/deletion event while a folder was awaiting
+        // forms must not let a stale permission or form be published.
+        const valid = dict();
+        for (const root of Object.keys(blocked)) {
+            const entry = blocked[root];
+            if (entry && !chainGone(entry.sessionId, known, parents)) {
+                valid[root] = entry;
+            }
+        }
+        extra.blocked = valid;
+        extra.blockedParents = parents;
         recompute();
     }
 
@@ -424,9 +624,29 @@ module.exports = plugin.defineWindow(function (ctx) {
     }
     for (const prefix of EVENTS) {
         Server.OnEvent(prefix).Connect(function (event) {
-            if (event.serverId === "local") {
-                readSoon();
+            if (event == null || typeof event !== "object" || event.serverId !== "local") {
+                return;
             }
+            if (prefix === "session.archived" || prefix === "session.unarchived" || prefix === "session.deleted") {
+                // The server's own archive/deleted events carry the exact type and data.sessionID.
+                // Apply them at once, before any read, and keep them on top of stale reads.
+                if (event.type !== prefix) {
+                    return;
+                }
+                const data = event.data;
+                const id = data != null && typeof data === "object" ? str(data.sessionID) : undefined;
+                if (id == null) {
+                    return;
+                }
+                if (prefix === "session.unarchived") {
+                    recordOverride(unarchivedIds, archivedIds, id);
+                } else {
+                    recordOverride(archivedIds, unarchivedIds, id);
+                    dropBlockedUnder(id);
+                }
+                recompute(true);
+            }
+            readSoon();
         });
     }
 

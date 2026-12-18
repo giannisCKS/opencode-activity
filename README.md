@@ -134,6 +134,22 @@ or delete anything.
 
 **Recent history** in Settings does not change this dialog.
 
+## Archived sessions and Desktop Hide
+
+The Inbox follows OpenCode v2.6.3's archive rules (#72139): archived sessions are excluded from
+unread, waiting, busy and failed state, and they do not pass that state to a live root. A live
+root stays in the Inbox; an archived child or intermediate ancestor simply contributes nothing to
+its family. A pending permission or form owned by an archived session, or under an archived
+ancestor, does not block its root. The local server's `session.archived`, `session.unarchived` and
+`session.deleted` events update the Inbox at once, even through a stale read, a new session's
+clock slack or a partial page. Later authoritative reads reconcile a missed restore or deletion
+(a partial omission is not proof), and an owner the plugin cannot classify is left alone rather
+than guessed archived.
+
+OpenCode v2.6.4's Desktop **Hide** (timed, until reply, or forever) is a separate private
+preference, not archive. The Sessions service does not expose Hide, so the Inbox cannot see or
+apply it: hiding a session does not archive it or remove it from the Inbox or Session history.
+
 ## Keyboard
 
 | Where | Keys |
@@ -172,7 +188,7 @@ Node 24.22.1 runs these tests. The repository does not declare a minimum Node ve
 
 | File | What it covers |
 | --- | --- |
-| `tests/inbox-trigger.test.cjs` | The plugin-drawn header and sidebar button: fixed size, count tag, open state |
+| `tests/inbox-trigger.test.cjs` | The plugin-drawn header and sidebar button and archive sync |
 | `tests/history.test.cjs` | The history model and controller against fake pages |
 | `tests/history-ui.test.cjs` | The history dialog tree, filters and command registration |
 
