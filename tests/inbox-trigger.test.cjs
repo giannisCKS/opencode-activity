@@ -1868,6 +1868,94 @@ test("Alt+digit follows displayed Catch up order and filter, ignoring Working an
     await tick();
 });
 
+test("live read and routed changes put unread first, with pending rows still reachable by shortcut and open", async function () {
+    let routed = { serverId: "local", id: "routed_me" };
+    const blockedPending = localSession("blocked_pending", { status: "idle", updated: NOW - 200000 });
+    const blockedQuestion = localSession("blocked_question", { status: "waiting-question", updated: NOW - 100000 });
+    const readMe = localSession("read_me", { status: "idle", updated: NOW - 120000 });
+    const routedMe = localSession("routed_me", { status: "idle", updated: NOW - 40000 });
+    const pageEntry = function (id, idle, viewed, updated) {
+        return {
+            id: id,
+            parentID: null,
+            title: "Session " + id,
+            time: { created: NOW - 1000000, updated: updated, idle: idle, viewed: viewed },
+            location: { directory: "/work/alpha" },
+        };
+    };
+    const page = [
+        pageEntry("blocked_pending", NOW - 10000, NOW - 50000, NOW - 200000),
+        pageEntry("blocked_question", NOW - 100000, NOW - 100000, NOW - 100000),
+        pageEntry("read_me", NOW - 120000, NOW - 90000, NOW - 120000),
+        pageEntry("routed_me", NOW - 40000, NOW - 100000, NOW - 40000),
+    ];
+    const h = await booted({
+        sessions: [blockedPending, blockedQuestion, readMe, routedMe],
+        position: "header",
+        routed: function () { return routed; },
+        respond: liveRespond(page, {
+            permissions: [permissionItem("p_pending_b", "blocked_pending")],
+        }),
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    assert.deepEqual(idsOf(sec.needs), ["blocked_pending", "blocked_question"], "blocked rows stay longest-waiting first, and pending wins its unread state");
+    assert.equal(sec.unread, 0);
+
+    // The live read marks read_me unread: it moves ahead of the blocked rows.
+    page[2].time.idle = NOW - 50000;
+    page[2].time.viewed = NOW - 90000;
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "read_me" } });
+    await settle(h);
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.deepEqual(idsOf(sec.needs), ["read_me", "blocked_pending", "blocked_question"]);
+    assert.equal(sec.unread, 1);
+    assert.ok(entryFor(sec, "p_pending_b"), "the pending row remains available");
+
+    // Clearing the route makes routed_me unread too, newest first, without duplicating pending.
+    routed = null;
+    h.services.Sessions.RoutedChanged.Fire();
+    await settle(h);
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.deepEqual(idsOf(sec.needs), ["routed_me", "read_me", "blocked_pending", "blocked_question"]);
+    assert.equal(sec.unread, 2);
+    assert.equal(new Set(idsOf(sec.needs)).size, sec.needs.length, "no duplicate rows");
+    assert.equal(entryFor(sec, "p_pending_b").blocked.sessionId, "blocked_pending");
+
+    let tree = renderSlot(h, "header-trigger", { sessionId: "ses_a" });
+    assert.equal(button(tree, HEADER_KEY).props.label, "Inbox: 4 to catch up, 0 working");
+    assert.equal(texts(badge(tree, HEADER_KEY))[0].props.text, "4");
+
+    // The keyboard shortcut and filter follow the same displayed Catch up order.
+    await pressToggle(h);
+    assert.equal(commandByBind(h, "alt+1").run(), null);
+    assert.equal(h.opened[h.opened.length - 1].sessionId, "routed_me", "first displayed row is the newest unread");
+    await pressToggle(h);
+    const filter = h.editors[0];
+    filter.SetText("me");
+    assert.equal(commandByBind(h, "alt+2").run(), null);
+    assert.equal(h.opened[h.opened.length - 1].sessionId, "read_me", "filtered shortcut follows unread-first order");
+    await pressToggle(h);
+    filter.SetText("me");
+    for (const listener of filter.listeners.keys) {
+        listener("ArrowDown");
+    }
+    assert.equal(h.calls.filter(function (c) { return c.kind === "focus"; }).pop().key, "row-local:routed_me", "ArrowDown lands on the first filtered unread row");
+    filter.SetText("blocked");
+    assert.equal(commandByBind(h, "alt+1").run(), null);
+    assert.equal(h.opened[h.opened.length - 1].sessionId, "blocked_pending", "filtered blocked order is preserved");
+
+    // The pending row still opens its blocked owner through the normal open path.
+    await pressToggle(h);
+    const env = envOf(h);
+    env.open(entryFor(env.sections, "p_pending_b"));
+    assert.deepEqual(h.opened[h.opened.length - 1], { server: "local", sessionId: "blocked_pending" });
+    h.task.releaseWait();
+    await tick();
+});
+
 // ---------------------------------------------------------------------------------------------
 // Archived sessions: family aggregation, pending owners, and live archive events
 
@@ -1909,6 +1997,65 @@ function extraOf(live) {
 function idsOf(entries) {
     return entries.map(function (e) { return e.session.id; });
 }
+
+test("unread Catch up rows come before blocked ones, newest first, with stable ties and pending precedence", function () {
+    const unreadNew = modelSession("u_new", { status: "idle", updated: NOW - 5000 });
+    const failedUnread = modelSession("u_fail", { status: "error", updated: NOW - 7000 });
+    const tiedA = modelSession("u_tie_a", { status: "idle", updated: NOW - 8000 });
+    const tiedB = modelSession("u_tie_b", { status: "idle", updated: NOW - 9000 });
+    const blockedLong = modelSession("b_long", { status: "waiting-permission", updated: NOW - 10000 });
+    const blockedShort = modelSession("b_short", { status: "waiting-question", updated: NOW - 2000 });
+    const dual = modelSession("dual", { status: "idle", updated: NOW - 6000 });
+    const workingUnread = modelSession("w_unread", { status: "busy", busy: true, updated: NOW - 4000 });
+    const workingOther = modelSession("w_other", { status: "busy", busy: true, updated: NOW - 3000 });
+    const recentNew = modelSession("r_new", { status: "idle", updated: NOW - 3000 });
+    const recentOld = modelSession("r_old", { status: "idle", updated: NOW - 9000 });
+    const archived = modelSession("archived", { status: "idle", updated: NOW - 1000 });
+    const archivedMap = Object.create(null);
+    archivedMap.archived = true;
+    const extra = extraOf(liveOf([
+        "u_new", "u_fail", "u_tie_a", "u_tie_b", "b_long", "b_short",
+        "dual", "w_unread", "w_other", "r_new", "r_old",
+    ], { archived: archivedMap }));
+    extra.reads = Object.create(null);
+    extra.reads.u_new = { idle: NOW - 500, viewed: NOW - 1000 };
+    extra.reads.u_fail = { idle: NOW - 300, viewed: NOW - 400 };
+    extra.reads.u_tie_a = { idle: NOW - 1000, viewed: NOW - 1100 };
+    extra.reads.u_tie_b = { idle: NOW - 1000, viewed: NOW - 1100 };
+    extra.reads.b_long = { idle: NOW - 1000, viewed: NOW - 1000 };
+    extra.reads.b_short = { idle: NOW - 1000, viewed: NOW - 1000 };
+    extra.reads.dual = { idle: NOW - 250, viewed: NOW - 400 };
+    extra.reads.w_unread = { idle: NOW - 100, viewed: NOW - 200, busy: NOW - 1500 };
+    extra.reads.w_other = { idle: NOW - 2000, viewed: NOW - 1000, busy: NOW - 900 };
+    extra.reads.r_new = { idle: NOW - 1500, viewed: NOW - 1400 };
+    extra.reads.r_old = { idle: NOW - 4000, viewed: NOW - 3500 };
+    extra.reads.archived = { idle: NOW - 8000, viewed: NOW - 8000 };
+    extra.blocked = Object.create(null);
+    extra.blocked.dual = { kind: "permission", id: "p_dual", sessionId: "dual", text: "Write file" };
+
+    const sec = model.sections([
+        unreadNew, failedUnread, tiedA, tiedB, blockedLong, blockedShort, dual,
+        workingUnread, workingOther, recentNew, recentOld, archived,
+    ], extra);
+
+    assert.deepEqual(idsOf(sec.needs), [
+        "u_fail", "u_new", "u_tie_b", "u_tie_a",
+        "b_long", "dual", "b_short",
+    ]);
+    assert.deepEqual(sec.needs.map(function (e) { return e.status; }), [
+        "failed", "unread", "unread", "unread",
+        "approval", "approval", "input",
+    ]);
+    assert.equal(sec.unread, 4);
+    assert.equal(sec.needs[1].session, unreadNew, "entries keep their session identity");
+    assert.equal(sec.needs[5].session, dual);
+    assert.equal(sec.needs[5].blocked, extra.blocked.dual, "pending wins a dual unread state without duplicating it");
+    assert.deepEqual(idsOf(sec.working), ["w_unread", "w_other"], "Working order ignores unread");
+    assert.deepEqual(idsOf(sec.recent), ["r_new", "r_old"], "Recent order ignores unread");
+    const all = idsOf(sec.needs).concat(idsOf(sec.working), idsOf(sec.recent));
+    assert.equal(new Set(all).size, all.length, "no duplicate rows across groups");
+    assert.equal(all.includes("archived"), false, "archived session stays hidden");
+});
 
 test("an archived child's busy or blocked state no longer reaches its live root", function () {
     const root = modelSession("root", { status: "idle", updated: NOW - 100000 });

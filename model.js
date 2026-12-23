@@ -143,7 +143,7 @@ function sections(list, extra) {
 
     const out = empty();
     const settled = [];
-    // Finished or failed since anyone last looked: Catch up, after what's blocked.
+    // Finished or failed since anyone last looked: Catch up, before what's blocked.
     const unseen = [];
     for (const key of order) {
         const f = families[key];
@@ -205,12 +205,10 @@ function sections(list, extra) {
     const descending = function (a, b) {
         return older(b, a) ? -1 : older(a, b) ? 1 : 0;
     };
-    // Catch up: what's blocked, the longest waiting first, then what's unread, newest first.
+    // Catch up: what's unread, newest first, then what's blocked, the longest waiting first.
     out.needs.sort(ascending);
     unseen.sort(descending);
-    for (const e of unseen) {
-        out.needs.push(e);
-    }
+    out.needs = unseen.concat(out.needs);
     out.unread = unseen.length;
     // Working: in the order runs started, so a busy session's stream of updates doesn't
     // reshuffle the group.
