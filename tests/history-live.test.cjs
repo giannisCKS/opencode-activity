@@ -1622,6 +1622,139 @@ test("a newer rearchive event wins over a late restore completion", async functi
     assert.equal(env.restoring, null);
 });
 
+test("a deferred restore whose row a refresh evicts still notifies onRestored once without a phantom row", async function () {
+    const restored = [];
+    const patch = deferred();
+    let listCalls = 0;
+    const h = boot({
+        onRestored: function (id) {
+            restored.push(id);
+        },
+        respond: function (method, p) {
+            if (method === "GET" && p === "local:/api/project?archived=true") {
+                return projectOk();
+            }
+            if (method === "GET" && p.indexOf("local:/api/session?") === 0) {
+                listCalls += 1;
+                if (listCalls === 1) {
+                    return reply(page([
+                        session({ id: "ses_arch", title: "Archived", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } }),
+                    ], null));
+                }
+                return reply(page([
+                    session({ id: "ses_other", title: "Other", time: { created: 1, updated: NOW - 3 * HOUR } }),
+                ], null));
+            }
+            if (method === "PATCH" && p === "local:/api/session/ses_arch") {
+                return patch.promise;
+            }
+            return reply(null, 404);
+        },
+    });
+    await h.open();
+    let env = h.env();
+    env.restore(env.rows[0]);
+    await flush(2);
+    assert.equal(h.writes().length, 1, "the restore PATCH is in flight");
+    env = h.env();
+    assert.equal(env.restoring, "ses_arch");
+
+    env.refresh();
+    await flush();
+    env = h.env();
+    assert.deepEqual(env.rows.map(function (r) { return r.id; }), ["ses_other"], "the refresh evicts the target beyond the loaded page");
+    assert.equal(env.restoring, "ses_arch", "the pending write remains tracked across refresh");
+
+    patch.resolve(reply(null, 204));
+    await flush();
+    env = h.env();
+    assert.deepEqual(restored, ["ses_arch"], "onRestored is called once even though the row is not held");
+    assert.deepEqual(env.rows.map(function (r) { return r.id; }), ["ses_other"], "no phantom row is added");
+    assert.equal(env.restoring, null);
+    assert.equal(h.toasts.length, 0);
+    assert.equal(h.writes().length, 1, "confirmation sends no second write");
+    assert.equal(h.listFetches().length, 2, "confirmation triggers no extra list read");
+});
+
+test("an invalid or denied readback after a timeout keeps ambiguity so the next row press reads before writing", async function () {
+    for (const bad of [
+        {
+            name: "malformed",
+            read: function () {
+                return detail(session({ id: "ses_wrong" }));
+            },
+            description: "history.archiveInvalid",
+        },
+        {
+            name: "denied",
+            read: function () {
+                return reply(null, 403);
+            },
+            description: "history.accessDenied",
+        },
+    ]) {
+        let patches = 0;
+        let detailReads = 0;
+        const live = session({ id: "ses_live", title: "Live", time: { created: 1, updated: NOW - HOUR } });
+        const h = boot({
+            respond: function (method, p) {
+                if (method === "GET" && p === "local:/api/project?archived=true") {
+                    return projectOk();
+                }
+                if (method === "GET" && p.indexOf("local:/api/session?") === 0) {
+                    return reply(page([live], null));
+                }
+                if (method === "GET" && p === "local:/api/session/ses_live") {
+                    detailReads += 1;
+                    if (detailReads === 1) {
+                        return bad.read();
+                    }
+                    return detail(live);
+                }
+                if (method === "PATCH" && p === "local:/api/session/ses_live") {
+                    patches += 1;
+                    if (patches === 1) {
+                        throw new Error("timeout");
+                    }
+                    return reply(null, 204);
+                }
+                return reply(null, 404);
+            },
+        });
+        await h.open();
+        let env = h.env();
+        env.archive(env.rows[0]);
+        await flush();
+        assert.equal(patches, 1, bad.name + ": the first write timed out");
+        assert.equal(h.toasts.length, 1, bad.name);
+        assert.equal(h.toasts[0].description, "history.archiveUnknown", bad.name);
+
+        env = h.env();
+        env.archive(env.rows[0]);
+        await flush();
+        env = h.env();
+        assert.equal(detailReads, 1, bad.name + ": an ambiguous row press reads the exact target first");
+        assert.equal(patches, 1, bad.name + ": a bad readback does not write");
+        assert.equal(h.toasts.length, 2, bad.name);
+        assert.equal(h.toasts[1].description, bad.description, bad.name);
+        assert.equal(env.rows[0].archived, false, bad.name);
+
+        const beforePress = h.requests.length;
+        env = h.env();
+        env.archive(env.rows[0]);
+        await flush();
+        env = h.env();
+        const newRequests = h.requests.slice(beforePress).map(function (r) {
+            return r.method + " " + r.path;
+        });
+        assert.equal(newRequests[0], "GET local:/api/session/ses_live", bad.name + ": the next row press reads the exact target before writing");
+        assert.equal(detailReads, 2, bad.name);
+        assert.equal(patches, 2, bad.name);
+        assert.equal(env.rows[0].archived, true, bad.name);
+        assert.equal(env.restoring, null, bad.name);
+    }
+});
+
 test("a second row Unarchive click after an ambiguous timeout reads the exact target and does not rewrite a lost success", async function () {
     const restored = [];
     let patches = 0;
@@ -2181,6 +2314,60 @@ test("a newer unarchive event wins over a late archive completion in the dialog"
     assert.equal(env.rows.find(function (r) { return r.id === "ses_a"; }).archived, false);
     assert.deepEqual(archived, [], "the newer event suppresses the stale archive callback");
     assert.equal(env.restoring, null);
+});
+
+test("a deferred archive whose row a refresh evicts still notifies onArchived once without a phantom row", async function () {
+    const archived = [];
+    const patch = deferred();
+    let listCalls = 0;
+    const h = boot({
+        onArchived: function (id) {
+            archived.push(id);
+        },
+        respond: function (method, p) {
+            if (method === "GET" && p === "local:/api/project?archived=true") {
+                return projectOk();
+            }
+            if (method === "GET" && p.indexOf("local:/api/session?") === 0) {
+                listCalls += 1;
+                if (listCalls === 1) {
+                    return reply(page([
+                        session({ id: "ses_a", title: "Alpha", time: { created: 1, updated: NOW - HOUR } }),
+                    ], null));
+                }
+                return reply(page([
+                    session({ id: "ses_b", title: "Beta", time: { created: 1, updated: NOW - 2 * HOUR } }),
+                ], null));
+            }
+            if (method === "PATCH" && p === "local:/api/session/ses_a") {
+                return patch.promise;
+            }
+            return reply(null, 404);
+        },
+    });
+    await h.open();
+    let env = h.env();
+    env.archive(env.rows[0]);
+    await flush(2);
+    assert.equal(h.writes().length, 1, "the archive PATCH is in flight");
+    env = h.env();
+    assert.equal(env.restoring, "ses_a");
+
+    env.refresh();
+    await flush();
+    env = h.env();
+    assert.deepEqual(env.rows.map(function (r) { return r.id; }), ["ses_b"], "the refresh evicts the target beyond the loaded page");
+    assert.equal(env.restoring, "ses_a", "the pending write remains tracked across refresh");
+
+    patch.resolve(reply(null, 204));
+    await flush();
+    env = h.env();
+    assert.deepEqual(archived, ["ses_a"], "onArchived is called once even though the row is not held");
+    assert.deepEqual(env.rows.map(function (r) { return r.id; }), ["ses_b"], "no phantom row is added");
+    assert.equal(env.restoring, null);
+    assert.equal(h.toasts.length, 0);
+    assert.equal(h.writes().length, 1, "confirmation sends no second write");
+    assert.equal(h.listFetches().length, 2, "confirmation triggers no extra list read");
 });
 
 // ---------------------------------------------------------------------------------------------

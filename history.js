@@ -1235,14 +1235,11 @@ function createController(deps) {
     }
 
     // Confirm an explicit archive/restore (204 or a readback that already holds the target state)
-    // on the still-current row. A newer opposite archive transition for this target or a tombstone
-    // wins over this older answer.
+    // on the still-current target. Lifecycle metadata and its notification do not depend on the
+    // target still having a visible row after a refresh; no phantom row is created. A newer
+    // opposite archive transition for this target or a tombstone wins over this older answer.
     function confirmWrite(id, startRev, target) {
         if (isTombstoned(id)) {
-            return false;
-        }
-        const row = byId[id];
-        if (row == null) {
             return false;
         }
         const entry = meta[id];
@@ -1251,7 +1248,10 @@ function createController(deps) {
         }
         const rev = ++eventSeq;
         metaOf(id).archived = { value: target, rev: rev };
-        row.archived = target;
+        const row = byId[id];
+        if (row != null) {
+            row.archived = target;
+        }
         return true;
     }
 
@@ -1263,14 +1263,15 @@ function createController(deps) {
         if (entry != null && entry.archived != null && entry.archived.rev > checkStartRev && entry.archived.value !== target) {
             return false;
         }
-        mergeFetched([readRow], { readStartRev: checkStartRev, attempt: attempt });
-        const row = byId[id];
-        if (row == null) {
-            return false;
+        if (byId[id] != null) {
+            mergeFetched([readRow], { readStartRev: checkStartRev, attempt: attempt });
         }
         const rev = ++eventSeq;
         metaOf(id).archived = { value: target, rev: rev };
-        row.archived = target;
+        const row = byId[id];
+        if (row != null) {
+            row.archived = target;
+        }
         return true;
     }
 
@@ -1348,7 +1349,9 @@ function createController(deps) {
             return false;
         }
         state.restoring = null;
-        ambiguous[id] = info.code === failureCode(target, "unknown");
+        // Preserve a previous timeout/unknown ambiguity until a valid exact-target readback
+        // resolves it; a denied or malformed readback is not that proof.
+        ambiguous[id] = ambiguous[id] === true || info.code === failureCode(target, "unknown");
         redraw();
         reportWriteFailure(info, target);
         return false;
@@ -1371,6 +1374,7 @@ function createController(deps) {
             const reached = (check.kind === "archived") === target;
             if (!reached) {
                 if (ctx.stage === "pre") {
+                    ambiguous[id] = false;
                     return { done: false, value: undefined };
                 }
                 const info = {
