@@ -1537,8 +1537,10 @@ function createController(deps) {
             return false;
         }
         if (!stillCurrentOpposite(id, target)) {
+            // A row absent or changed by a refresh is not an authoritative answer for the
+            // dispatched write; keep it ambiguous so the next press reads the exact target first.
             state.restoring = null;
-            ambiguous[id] = false;
+            ambiguous[id] = true;
             redraw();
             return false;
         }

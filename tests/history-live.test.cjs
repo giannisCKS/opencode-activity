@@ -2370,6 +2370,142 @@ test("a deferred archive whose row a refresh evicts still notifies onArchived on
     assert.equal(h.listFetches().length, 2, "confirmation triggers no extra list read");
 });
 
+test("an evicted row whose dispatched write times out keeps ambiguity for both directions and reconciles on re-press without a second PATCH", async function () {
+    for (const direction of [
+        {
+            name: "restore",
+            id: "ses_arch",
+            otherId: "ses_other",
+            target: false,
+            initialArchived: true,
+            callback: "onRestored",
+            action: function (env, row) {
+                env.restore(row);
+            },
+        },
+        {
+            name: "archive",
+            id: "ses_a",
+            otherId: "ses_b",
+            target: true,
+            initialArchived: false,
+            callback: "onArchived",
+            action: function (env, row) {
+                env.archive(row);
+            },
+        },
+    ]) {
+        const id = direction.id;
+        const target = direction.target;
+        const current = function (archived) {
+            return session({
+                id: id,
+                title: "Target",
+                time: {
+                    created: 1,
+                    updated: NOW - 2 * HOUR,
+                    archived: archived ? NOW - HOUR : undefined,
+                },
+            });
+        };
+        const other = session({
+            id: direction.otherId,
+            title: "Other",
+            time: { created: 1, updated: NOW - 3 * HOUR },
+        });
+        let listCalls = 0;
+        let patches = 0;
+        let detailReads = 0;
+        let unexpectedPatches = 0;
+        const patch = deferred();
+        const notified = [];
+        const h = boot({
+            onRestored: function (got) {
+                notified.push({ kind: "onRestored", id: got });
+            },
+            onArchived: function (got) {
+                notified.push({ kind: "onArchived", id: got });
+            },
+            respond: function (method, p) {
+                if (method === "GET" && p === "local:/api/project?archived=true") {
+                    return projectOk();
+                }
+                if (method === "GET" && p.indexOf("local:/api/session?") === 0) {
+                    listCalls += 1;
+                    if (listCalls === 1 || listCalls === 3) {
+                        return reply(page([current(direction.initialArchived)], null));
+                    }
+                    return reply(page([other], null));
+                }
+                if (method === "GET" && p === "local:/api/session/" + id) {
+                    detailReads += 1;
+                    return detail(current(target));
+                }
+                if (method === "PATCH" && p === "local:/api/session/" + id) {
+                    patches += 1;
+                    if (patches === 1) {
+                        return patch.promise;
+                    }
+                    unexpectedPatches += 1;
+                    return reply(null, 500);
+                }
+                return reply(null, 404);
+            },
+        });
+        await h.open();
+        let env = h.env();
+        assert.deepEqual(env.rows.map(function (r) { return r.id; }), [id], direction.name + ": initial row");
+        assert.equal(env.rows[0].archived, direction.initialArchived, direction.name);
+
+        direction.action(env, env.rows[0]);
+        await flush(2);
+        assert.equal(patches, 1, direction.name + ": the write is dispatched");
+        env = h.env();
+        assert.equal(env.restoring, id, direction.name + ": busy mark set while PATCH is pending");
+
+        env.refresh();
+        await flush();
+        env = h.env();
+        assert.deepEqual(env.rows.map(function (r) { return r.id; }), [other.id], direction.name + ": refresh evicts the target");
+        assert.equal(env.restoring, id, direction.name + ": pending write stays tracked across refresh");
+
+        patch.reject(new Error("timeout"));
+        await flush();
+        env = h.env();
+        assert.equal(patches, 1, direction.name + ": one PATCH total");
+        assert.equal(env.restoring, null, direction.name + ": failed dispatched PATCH unlocks busy silently");
+        assert.equal(h.toasts.length, 0, direction.name + ": evicted row failure offers no stale toast");
+        assert.deepEqual(notified, [], direction.name + ": no callback on the unconfirmed failure");
+
+        env.refresh();
+        await flush();
+        env = h.env();
+        assert.deepEqual(env.rows.map(function (r) { return r.id; }), [id], direction.name + ": stale opposite-state row reappears");
+        assert.equal(env.rows[0].archived, direction.initialArchived, direction.name);
+
+        direction.action(env, env.rows[0]);
+        await flush();
+        env = h.env();
+        const detailGets = h.requests.filter(function (r) {
+            return r.method === "GET" && r.path === "local:/api/session/" + id;
+        });
+        const patchRequests = h.requests.filter(function (r) {
+            return r.method === "PATCH" && r.path === "local:/api/session/" + id;
+        });
+        assert.equal(detailReads, 1, direction.name + ": one exact target readback");
+        assert.equal(detailGets.length, 1, direction.name + ": exactly one detail GET in total");
+        assert.equal(patches, 1, direction.name + ": one PATCH total");
+        assert.equal(patchRequests.length, 1, direction.name + ": exactly one PATCH in total");
+        assert.equal(unexpectedPatches, 0, direction.name + ": no second PATCH can satisfy the fixture");
+        assert.deepEqual(notified, [{ kind: direction.callback, id: id }], direction.name + ": the correct callback runs once");
+        assert.equal(env.restoring, null, direction.name + ": busy cleared after reconciliation");
+        const row = env.rows.find(function (r) { return r.id === id; });
+        assert.ok(row, direction.name + ": the row stays held");
+        assert.equal(row.archived, target, direction.name + ": reconciled to the target state");
+        assert.equal(h.toasts.length, 0, direction.name + ": reconciliation reports no failure");
+    }
+});
+
 // ---------------------------------------------------------------------------------------------
 // Restore focus intent and reconnect reconciliation queues
 
