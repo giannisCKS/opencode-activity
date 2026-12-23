@@ -3876,6 +3876,8 @@ module.exports = plugin.defineWindow(function (ctx) {
     // room between the glyph and the count badge. The badge always shows 0, 1 … 9+ so the control
     // never changes width or disappears at zero; the accessible label and help carry the exact
     // counts and the bound shortcut. It is standalone: the titlebar has no session requirement.
+    // The titlebar seats Rune's own quiet `nav_button` items, so the glyph stays `icon-weak` and
+    // the count is plain `text-weak` with no fill; only Rune's selected surface marks it open.
     const TITLEBAR_W = 46;
     const TITLEBAR_H = 28;
     const TITLEBAR_ICON_LEFT = 4;
@@ -3916,7 +3918,7 @@ module.exports = plugin.defineWindow(function (ctx) {
                     h: 16,
                     center: true,
                 }, [
-                    ui.icon("inbox", { size: 16, color: open ? "accent" : "icon-base" }),
+                    ui.icon("inbox", { size: 16, color: "icon-weak" }),
                 ]),
                 ui.box({
                     key: TITLEBAR_TRIGGER + "-count",
@@ -3925,7 +3927,6 @@ module.exports = plugin.defineWindow(function (ctx) {
                     h: TITLEBAR_BADGE_H,
                     radius: TITLEBAR_BADGE_H / 2,
                     center: true,
-                    fill: "accent",
                     enter: "none",
                     exit: "none",
                 }, [
@@ -3934,7 +3935,7 @@ module.exports = plugin.defineWindow(function (ctx) {
                         size: 11,
                         weight: "medium",
                         lineHeight: TITLEBAR_BADGE_H,
-                        color: "text-on-accent",
+                        color: "text-weak",
                         tabular: true,
                         noWrap: true,
                         tracking: 0.1,

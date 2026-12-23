@@ -1239,7 +1239,7 @@ test("the titlebar.end trigger is a compact fixed 28 pt icon with a legible spac
     assert.equal(glyphChild.kind, "icon");
     assert.equal(glyphChild.props.name, "inbox");
     assert.equal(glyphChild.props.size, 16);
-    assert.equal(glyphChild.props.color, "icon-base");
+    assert.equal(glyphChild.props.color, "icon-weak", "titlebar glyph matches Rune's quiet titlebar icons");
 
     let tag = badge(tree, TITLEBAR_KEY);
     assert.ok(tag, "zero draws a badge too, so the control never changes shape");
@@ -1250,7 +1250,7 @@ test("the titlebar.end trigger is a compact fixed 28 pt icon with a legible spac
     assert.equal(tag.props.pin.top, 6);
     assert.equal(tag.props.radius, 8);
     assert.equal(tag.props.center, true);
-    assert.equal(tag.props.fill, "accent");
+    assert.equal(tag.props.fill, undefined, "no vivid fill behind the count");
     assert.equal(tag.props.enter, "none");
     assert.equal(tag.props.exit, "none");
     const gap = (tb.props.w - tag.props.pin.right - tag.props.w) - (glyph.props.pin.left + glyph.props.w);
@@ -1261,7 +1261,7 @@ test("the titlebar.end trigger is a compact fixed 28 pt icon with a legible spac
     assert.equal(tagText.props.size, 11, "the badge count is legible");
     assert.equal(tagText.props.weight, "medium");
     assert.equal(tagText.props.lineHeight, 16);
-    assert.equal(tagText.props.color, "text-on-accent");
+    assert.equal(tagText.props.color, "text-weak", "count reads as neutral secondary text");
     assert.equal(tagText.props.tabular, true);
     assert.equal(tagText.props.noWrap, true);
     assert.equal(tb.props.label, "Inbox: 0 to catch up, 0 working");
@@ -1275,6 +1275,9 @@ test("the titlebar.end trigger is a compact fixed 28 pt icon with a legible spac
     tb = button(tree, TITLEBAR_KEY);
     tag = badge(tree, TITLEBAR_KEY);
     assert.equal(texts(tag)[0].props.text, "1");
+    assert.equal(tag.props.fill, undefined);
+    assert.equal(texts(tag)[0].props.color, "text-weak");
+    assert.equal(tb.children[0].children[0].props.color, "icon-weak");
     assert.equal(tb.props.w, 46);
     assert.equal(tb.props.h, 28);
     assert.deepEqual(tb.children[0].props.pin, { top: 6, left: 4 });
@@ -1291,6 +1294,9 @@ test("the titlebar.end trigger is a compact fixed 28 pt icon with a legible spac
     tag = badge(tree, TITLEBAR_KEY);
     tagText = texts(tag)[0];
     assert.equal(tagText.props.text, "9+");
+    assert.equal(tag.props.fill, undefined);
+    assert.equal(tagText.props.color, "text-weak");
+    assert.equal(tb.children[0].children[0].props.color, "icon-weak");
     assert.equal(tag.props.w, 18, "the widest badge text still fits without clipping");
     assert.equal(tag.props.h, 16);
     assert.equal(tb.props.w, 46, "the control keeps its fixed width");
@@ -1298,8 +1304,8 @@ test("the titlebar.end trigger is a compact fixed 28 pt icon with a legible spac
     assert.equal(tb.props.label, "Inbox: 12 to catch up, 2 working");
     assert.equal(tb.props.help, "Inbox: 12 to catch up, 2 working  Ctrl+L");
 
-    // Open reads the host state outside the memo and shows the selected/accent state; the badge is
-    // no second button and adds no Tab stop.
+    // Open reads the host state outside the memo and keeps the neutral selected surface with quiet
+    // inks; the badge is no second button and adds no Tab stop.
     const focusables = all(tb).filter(function (n) { return n !== tb && n.props && n.props.focusable === true; });
     assert.equal(focusables.length, 0);
     for (const n of all(tag)) {
@@ -1309,11 +1315,15 @@ test("the titlebar.end trigger is a compact fixed 28 pt icon with a legible spac
     h.popover.open = false;
     tree = renderSlot(h, "titlebar-trigger", {});
     assert.equal(button(tree, TITLEBAR_KEY).props.selected, false);
-    assert.equal(glyphIcon(tree, TITLEBAR_KEY).props.color, "icon-base");
+    assert.equal(glyphIcon(tree, TITLEBAR_KEY).props.color, "icon-weak");
+    assert.equal(badge(tree, TITLEBAR_KEY).props.fill, undefined);
+    assert.equal(texts(badge(tree, TITLEBAR_KEY))[0].props.color, "text-weak");
     h.popover.open = true;
     tree = renderSlot(h, "titlebar-trigger", {});
-    assert.equal(button(tree, TITLEBAR_KEY).props.selected, true);
-    assert.equal(glyphIcon(tree, TITLEBAR_KEY).props.color, "accent");
+    assert.equal(button(tree, TITLEBAR_KEY).props.selected, true, "open keeps a neutral selected indication");
+    assert.equal(glyphIcon(tree, TITLEBAR_KEY).props.color, "icon-weak");
+    assert.equal(badge(tree, TITLEBAR_KEY).props.fill, undefined);
+    assert.equal(texts(badge(tree, TITLEBAR_KEY))[0].props.color, "text-weak");
 });
 
 test("a titlebar.end press opens below its trigger aligned to the end, and the shortcut stays safe", async function () {
