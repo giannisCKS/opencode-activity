@@ -3,12 +3,13 @@
 // its visible rows, and a footer that says what is listed and offers Refresh and the next page.
 // Rows carry their archive state in words as well as by tone: Archived is distinct from Not
 // archived, and neither claims desktop visibility. The header's More… overflow reaches Archived
-// recovery without adding a primary tab, keeps concise Hide/Mute help, and the footer marks
-// refreshing and stale snapshots plainly.
+// recovery without adding a primary tab, keeps concise Archive/Unarchive and Hide/Mute help, and
+// the footer marks refreshing and stale snapshots plainly.
 //
-// Every label comes from the catalog. A row's press opens that session; an archived row's own
-// Unarchive button, a sibling of the row in an overflow-safe trailing chip, restores it and never
-// opens it. Nothing here archives or deletes.
+// Every label comes from the catalog. A row's press opens that session; a confirmed active row's
+// own Archive button and an archived row's own Unarchive button, each a sibling of the row in an
+// overflow-safe trailing chip, change the archive state and never open it. Nothing here simulates
+// Desktop Hide or deletes.
 
 const ui = require("@opencode/ui");
 const history = require("@self/history");
@@ -24,18 +25,19 @@ const CONTROLS = Object.freeze({ w: "full", gap: 8, align: "start" });
 const FILTERS = Object.freeze({ gap: 8, align: "center", shrink: true, minW: 0 });
 const LIST = Object.freeze({ key: "session-history-list", w: "full", grow: 1, minH: 0, direction: "col", role: "list", scrollY: true });
 const ROW = Object.freeze({ w: "full", direction: "col", px: 12, py: 7, gap: 2, radius: 6, role: "button", hoverTransition: "instant", hoverGroup: true });
-// An archived row's own Unarchive button sits beside the row, never inside it: a nested control's
+// A row's own Archive or Unarchive button sits beside the row, never inside it: a nested control's
 // press reaches the pressable ancestor, so a button inside the row would also open the session.
 // The row takes the width that leaves, and the button keeps its own.
 const ROW_SLOT = Object.freeze({ w: "full", direction: "row", align: "center", gap: 8 });
 const ROW_FILL = Object.freeze({ grow: 1, shrink: true, minW: 0 });
 // A quiet secondary action beside the row: `ghost-muted` is the host's own softer ghost, so the
-// button reads as available without competing with the row's title.
-const UNARCHIVE = Object.freeze({ h: 24, px: 8, radius: 4, variant: "ghost-muted", size: "small" });
+// button reads as available without competing with the row's title. Archive and Unarchive share
+// this one shape, mirroring each other by row state.
+const ACTION_BUTTON = Object.freeze({ h: 24, px: 8, radius: 4, variant: "ghost-muted", size: "small" });
 // ui.button takes no fill or border props, so the chip is a non-interactive wrapper around it:
 // the row's archive-chip tokens (surface-1, border-weak), with the button's own hover and focus
 // ring drawn on top.
-const UNARCHIVE_CHIP = Object.freeze({ radius: 4, fill: "surface-1", border: "border-weak", shrink: false });
+const ACTION_CHIP = Object.freeze({ radius: 4, fill: "surface-1", border: "border-weak", shrink: false });
 const LIT = Object.freeze({ key: "lit", pin: { top: 0, left: 0, right: 0, bottom: 0 }, radius: 6, fill: "surface-hover", revealOnHover: true, enter: "none", exit: "none" });
 const LINE1 = Object.freeze({ w: "full", h: 18, gap: 8, align: "center" });
 const LINE2 = Object.freeze({ w: "full", h: 16, gap: 8, align: "center" });
@@ -343,29 +345,33 @@ function row(v, env, item) {
         ]),
         ui.row(LINE2, line2),
     ]);
-    // An active row is the row alone: there is nothing to restore.
-    if (!item.archived) {
+    // Only a confirmed boolean archive state gets a trailing action: an archived row offers
+    // Unarchive, a confirmed active row offers Archive. Anything else is the read-only row alone.
+    const action = item.archived === true
+        ? { kind: "unarchive", textKey: "history.unarchive", labelKey: "history.unarchive.label", run: function () { env.restore(item); } }
+        : item.archived === false
+            ? { kind: "archive", textKey: "history.archive", labelKey: "history.archive.label", run: function () { env.archive(item); } }
+            : null;
+    if (action == null) {
         return body;
     }
-    // Archived: Unarchive beside it, the only write this dialog makes. Its press never reaches the
-    // row, so it cannot also open the session. One write runs at a time, so every button but that
-    // session's own is inert meanwhile rather than looking pressable and doing nothing: the busy
-    // one shows the host's own loader, and the rest are plainly disabled.
+    // The action sits beside the row, one of the dialog's two explicit writes. Its press never
+    // reaches the row, so it cannot also open the session. One write runs at a time, so every
+    // button but that session's own is inert meanwhile rather than looking pressable and doing
+    // nothing: the busy one shows the host's own loader, and the rest are plainly disabled.
     const busy = env.restoring === item.id;
     const blocked = env.restoring != null && !busy;
-    const button = ui.button(Object.assign({}, UNARCHIVE, {
-        key: "history-unarchive-" + item.id,
-        text: env.I18n.T("history.unarchive"),
-        label: env.I18n.T("history.unarchive.label", { title: title }),
+    const button = ui.button(Object.assign({}, ACTION_BUTTON, {
+        key: "history-" + action.kind + "-" + item.id,
+        text: env.I18n.T(action.textKey),
+        label: env.I18n.T(action.labelKey, { title: title }),
         loading: busy,
         disabled: blocked,
-        onPress: v.Handler(function () {
-            env.restore(item);
-        }),
+        onPress: v.Handler(action.run),
     }));
     return ui.row(Object.assign({}, ROW_SLOT, { key: "history-slot-" + item.id }), [
         ui.box(ROW_FILL, [body]),
-        ui.box(Object.assign({}, UNARCHIVE_CHIP, { key: "history-unarchive-chip-" + item.id }), [button]),
+        ui.box(Object.assign({}, ACTION_CHIP, { key: "history-" + action.kind + "-chip-" + item.id }), [button]),
     ]);
 }
 
@@ -556,8 +562,8 @@ function render(v, env) {
     if (env.stale === true) {
         notes.push(ui.row(STALE, { key: "session-history-stale" }, [ui.text(I18n.T("history.stale"), STALE_TEXT)]));
     }
-    // Concise native help: archive state is not desktop visibility, and archived recovery lives
-    // on archived rows and in Desktop's own Search sessions.
+    // Concise native help: archive state is not desktop visibility, Archive/Unarchive act on a
+    // row's own button, and archived recovery also lives in Desktop's own Search sessions.
     notes.push(ui.text(I18n.T("history.hideHelp"), HELP));
     notes.push(ui.text(I18n.T("history.recoveryHelp"), HELP));
     head.push(ui.col(NOTES, notes));

@@ -69,6 +69,12 @@ function fakeDeps(answers, writes) {
         onRestoreFailed: function (info) {
             calls.push({ kind: "restoreFailed", info: info });
         },
+        onArchived: function (id) {
+            calls.push({ kind: "archived", id: id });
+        },
+        onArchiveFailed: function (info) {
+            calls.push({ kind: "archiveFailed", info: info });
+        },
         fetch: async function (path) {
             calls.push({ kind: "fetch", path: path });
             const answer = queue.shift();
@@ -104,6 +110,16 @@ function fakeDeps(answers, writes) {
         failures: function () {
             return calls.filter(function (c) {
                 return c.kind === "restoreFailed";
+            });
+        },
+        archives: function () {
+            return calls.filter(function (c) {
+                return c.kind === "archived";
+            });
+        },
+        archiveFailures: function () {
+            return calls.filter(function (c) {
+                return c.kind === "archiveFailed";
             });
         },
     };
@@ -1032,6 +1048,294 @@ test("a restore that lands after a fresh reopen does not write into the new walk
     assert.equal(await write, false);
     // The reopened list holds the server's own answer: the row is archived as it was read.
     assert.equal(ctrl.state.items[0].archived, true);
+    assert.equal(ctrl.state.restoring, null);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Archive
+
+const ARCHIVED_OK = { ok: true, status: 204, json: null };
+
+test("archiving an active row writes the documented PATCH and sets its archive state", async function () {
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+    ], [ARCHIVED_OK]);
+    assert.equal(ctrl.rows()[0].archived, false);
+
+    assert.equal(await ctrl.archive(ctrl.rows()[0]), true);
+    assert.deepEqual(deps.writes(), [{
+        kind: "write",
+        path: "local:/api/session/ses_live",
+        body: { archived: true },
+    }]);
+    // The row stays listed, now archived: the list is not reloaded for the server's answer.
+    assert.equal(ctrl.rows().length, 1);
+    assert.equal(ctrl.rows()[0].id, "ses_live");
+    assert.equal(ctrl.rows()[0].archived, true);
+    assert.equal(ctrl.state.restoring, null);
+    assert.deepEqual(deps.archives().map(function (c) { return c.id; }), ["ses_live"]);
+    assert.equal(deps.archiveFailures().length, 0);
+    assert.equal(deps.fetches().length, 2);
+});
+
+test("archive refuses rows that are already archived, unknown, malformed or stale", async function () {
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([
+            session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } }),
+            session({ id: "ses_arch", time: { created: 1, updated: NOW - 3 * HOUR, archived: NOW - 2 * HOUR } }),
+        ], null) },
+        { ok: true, status: 200, json: [] },
+    ], [ARCHIVED_OK]);
+    const live = ctrl.state.items.find(function (r) { return r.id === "ses_live"; });
+    const archived = ctrl.state.items.find(function (r) { return r.id === "ses_arch"; });
+    assert.equal(await ctrl.archive(archived), false);
+    assert.equal(await ctrl.archive(null), false);
+    assert.equal(await ctrl.archive({}), false);
+    assert.equal(await ctrl.archive({ id: "" }), false);
+    assert.equal(await ctrl.archive({ id: "ses_gone", archived: false }), false);
+    // A row object from an older draw cannot write against state the list no longer holds.
+    assert.equal(ctrl.handleEvent({ type: "session.archived", serverId: "local", data: { sessionID: "ses_live" } }), true);
+    assert.equal(await ctrl.archive(live), false);
+    assert.deepEqual(deps.writes(), []);
+    assert.equal(ctrl.state.restoring, null);
+});
+
+test("the session id is percent-encoded in an archive write path", async function () {
+    const awkward = "ses/a b+c=d";
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: awkward, time: { created: 1, updated: NOW - 2 * HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+    ], [ARCHIVED_OK]);
+    assert.equal(await ctrl.archive(ctrl.rows()[0]), true);
+    assert.equal(deps.writes()[0].path, "local:/api/session/ses%2Fa%20b%2Bc%3Dd");
+    assert.deepEqual(deps.writes()[0].body, { archived: true });
+});
+
+test("archive and restore share one busy mark: neither direction overlaps the other", async function () {
+    let release;
+    const pending = new Promise(function (resolve) { release = resolve; });
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([
+            session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } }),
+            session({ id: "ses_arch", time: { created: 1, updated: NOW - 3 * HOUR, archived: NOW - 2 * HOUR } }),
+        ], null) },
+        { ok: true, status: 200, json: [] },
+    ], [pending, RESTORED]);
+    const first = ctrl.archive(ctrl.rows()[0]);
+    await settle();
+    assert.equal(ctrl.state.restoring, "ses_live");
+    assert.equal(ctrl.state.items.find(function (r) { return r.id === "ses_live"; }).archived, false);
+    assert.equal(await ctrl.archive(ctrl.rows()[0]), false);
+    assert.equal(await ctrl.restore(ctrl.state.items.find(function (r) { return r.id === "ses_arch"; })), false);
+    assert.equal(deps.writes().length, 1);
+
+    release(ARCHIVED_OK);
+    assert.equal(await first, true);
+    assert.equal(ctrl.state.restoring, null);
+    assert.equal(ctrl.state.items.find(function (r) { return r.id === "ses_live"; }).archived, true);
+    assert.equal(ctrl.state.items.find(function (r) { return r.id === "ses_arch"; }).archived, true);
+
+    assert.equal(await ctrl.restore(ctrl.state.items.find(function (r) { return r.id === "ses_arch"; })), true);
+    assert.equal(ctrl.state.items.find(function (r) { return r.id === "ses_arch"; }).archived, false);
+    assert.equal(deps.writes().length, 2);
+});
+
+test("an archive is accepted only on 204 and reports a safe failure classification otherwise", async function () {
+    const cases = [
+        { answer: ARCHIVED_OK, ok: true, archived: true, code: null },
+        { answer: { ok: true, status: 200, json: null }, ok: false, archived: false, code: "archiveInvalid" },
+        { answer: { ok: true, status: 202, json: {} }, ok: false, archived: false, code: "archiveInvalid" },
+        { answer: { ok: false, status: 400, json: null }, ok: false, archived: false, code: "archiveInvalid" },
+        { answer: { ok: false, status: 422, json: null }, ok: false, archived: false, code: "archiveInvalid" },
+        { answer: { ok: false, status: 403, json: null }, ok: false, archived: false, code: "accessDenied" },
+        { answer: { ok: false, status: 500, json: null }, ok: false, archived: false, code: "archiveUnknown" },
+    ];
+    for (const c of cases) {
+        const { deps, ctrl } = await opened([
+            { ok: true, status: 200, json: page([session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } })], null) },
+            { ok: true, status: 200, json: [] },
+        ], [c.answer]);
+        assert.equal(await ctrl.archive(ctrl.rows()[0]), c.ok, String(c.answer.status));
+        assert.equal(ctrl.state.items[0].archived, c.archived, String(c.answer.status));
+        assert.equal(ctrl.state.restoring, null);
+        assert.equal(deps.archives().length, c.ok ? 1 : 0);
+        assert.equal(deps.archiveFailures().length, c.ok ? 0 : 1);
+        if (!c.ok) {
+            assert.equal(deps.archiveFailures()[0].info.code, c.code, String(c.answer.status));
+        }
+    }
+});
+
+test("a transport failure during an archive is a reported unknown failure, not a throw", async function () {
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+    ], [new Error("offline")]);
+    assert.equal(await ctrl.archive(ctrl.rows()[0]), false);
+    assert.equal(ctrl.rows()[0].archived, false);
+    assert.equal(ctrl.state.restoring, null);
+    assert.equal(deps.archiveFailures().length, 1);
+    assert.equal(deps.archiveFailures()[0].info.code, "archiveUnknown");
+    assert.equal(deps.archiveFailures()[0].info.status, null);
+});
+
+test("an archive 404/409 recheck tombstones missing targets and reconciles a reached or conflicting state", async function () {
+    // 404 write and 404 readback: the target is gone and the row leaves the list.
+    {
+        const { deps, ctrl } = await opened([
+            { ok: true, status: 200, json: page([session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } })], null) },
+            { ok: true, status: 200, json: [] },
+            { ok: false, status: 404, json: null },
+        ], [{ ok: false, status: 404, json: null }]);
+        assert.equal(await ctrl.archive(ctrl.rows()[0]), false);
+        assert.deepEqual(ctrl.state.items, []);
+        assert.equal(deps.archiveFailures().length, 1);
+        assert.equal(deps.archiveFailures()[0].info.code, "archiveMissing");
+        assert.equal(deps.archiveFailures()[0].info.status, 404);
+        assert.equal(deps.archives().length, 0);
+    }
+    // 404 write and a malformed/wrong-id readback is an invalid answer, never success.
+    {
+        const { deps, ctrl } = await opened([
+            { ok: true, status: 200, json: page([session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } })], null) },
+            { ok: true, status: 200, json: [] },
+            { ok: true, status: 200, json: { data: session({ id: "ses_wrong" }) } },
+        ], [{ ok: false, status: 404, json: null }]);
+        assert.equal(await ctrl.archive(ctrl.rows()[0]), false);
+        assert.equal(ctrl.state.items[0].archived, false);
+        assert.equal(deps.archiveFailures().length, 1);
+        assert.equal(deps.archiveFailures()[0].info.code, "archiveInvalid");
+    }
+    // 409 write with a readback that still says active is an unresolved conflict; Retry stays open.
+    {
+        const { deps, ctrl } = await opened([
+            { ok: true, status: 200, json: page([session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } })], null) },
+            { ok: true, status: 200, json: [] },
+            { ok: true, status: 200, json: { data: session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } }) } },
+        ], [{ ok: false, status: 409, json: null }]);
+        assert.equal(await ctrl.archive(ctrl.rows()[0]), false);
+        assert.equal(ctrl.state.items[0].archived, false);
+        assert.equal(deps.archiveFailures().length, 1);
+        assert.equal(deps.archiveFailures()[0].info.code, "archiveUnknown");
+        assert.equal(deps.archiveFailures()[0].info.status, 409);
+    }
+    // 409 write with a readback already at archived confirms the archive once, without a second PATCH.
+    {
+        const { deps, ctrl } = await opened([
+            { ok: true, status: 200, json: page([session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } })], null) },
+            { ok: true, status: 200, json: [] },
+            { ok: true, status: 200, json: { data: session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } }) } },
+        ], [{ ok: false, status: 409, json: null }]);
+        assert.equal(await ctrl.archive(ctrl.rows()[0]), true);
+        assert.equal(ctrl.state.items[0].archived, true);
+        assert.equal(ctrl.state.restoring, null);
+        assert.deepEqual(deps.archives().map(function (c) { return c.id; }), ["ses_live"]);
+        assert.equal(deps.archiveFailures().length, 0);
+        assert.equal(deps.fetches().length, 3);
+    }
+});
+
+test("archive retry reads the exact local target and never rewrites a lost success", async function () {
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+        { ok: true, status: 200, json: { data: session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } }) } },
+    ], [new Error("timeout")]);
+    assert.equal(await ctrl.archive(ctrl.rows()[0]), false);
+    assert.equal(ctrl.rows()[0].archived, false);
+    assert.equal(deps.archiveFailures().length, 1);
+    const info = deps.archiveFailures()[0].info;
+    assert.equal(info.code, "archiveUnknown");
+
+    assert.equal(await ctrl.retryArchive(info), true);
+    // The retry re-read the exact target, saw it already archived, and did not PATCH again.
+    assert.equal(deps.writes().length, 1);
+    assert.equal(deps.fetches().length, 3);
+    assert.equal(deps.fetches()[2].path, "local:/api/session/ses_live");
+    assert.equal(ctrl.rows()[0].archived, true);
+    assert.deepEqual(deps.archives().map(function (c) { return c.id; }), ["ses_live"]);
+    assert.equal(ctrl.state.restoring, null);
+});
+
+test("archive retry rewrites only while the exact target is still active", async function () {
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+        { ok: true, status: 200, json: { data: session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } }) } },
+    ], [new Error("timeout"), ARCHIVED_OK]);
+    assert.equal(await ctrl.archive(ctrl.rows()[0]), false);
+    const info = deps.archiveFailures()[0].info;
+    assert.equal(info.code, "archiveUnknown");
+
+    assert.equal(await ctrl.retryArchive(info), true);
+    assert.equal(deps.fetches().length, 3);
+    assert.equal(deps.writes().length, 2);
+    assert.deepEqual(deps.writes()[1].body, { archived: true });
+    assert.equal(ctrl.rows()[0].archived, true);
+    assert.equal(deps.archives().length, 1);
+});
+
+test("an archive retry is inert after a newer lifecycle event, close or reopen", async function () {
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+    ], [{ ok: false, status: 500, json: null }]);
+    assert.equal(await ctrl.archive(ctrl.rows()[0]), false);
+    assert.equal(deps.archiveFailures().length, 1);
+    const info = deps.archiveFailures()[0].info;
+    const before = deps.fetches().length;
+
+    ctrl.handleEvent({ type: "session.unarchived", serverId: "local", data: { sessionID: "ses_live" } });
+    assert.equal(await ctrl.retryArchive(info), false);
+    assert.equal(deps.fetches().length, before);
+    assert.equal(deps.writes().length, 1);
+
+    ctrl.close();
+    assert.equal(await ctrl.retryArchive(info), false);
+    assert.equal(deps.fetches().length, before);
+    assert.equal(deps.writes().length, 1);
+    assert.equal(ctrl.state.restoring, null);
+});
+
+test("an archive that lands after close or reopen changes no state and reports nothing", async function () {
+    let release;
+    const pending = new Promise(function (resolve) { release = resolve; });
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+        { ok: true, status: 200, json: page([session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+    ], [pending]);
+    const write = ctrl.archive(ctrl.rows()[0]);
+    await settle();
+    ctrl.close();
+    await ctrl.open();
+    await settle();
+    release(ARCHIVED_OK);
+    assert.equal(await write, false);
+    assert.equal(deps.archives().length, 0);
+    assert.equal(deps.archiveFailures().length, 0);
+    assert.equal(ctrl.state.restoring, null);
+    // The reopened list holds the server's own active state, untouched by the old answer.
+    assert.equal(ctrl.state.items[0].archived, false);
+});
+
+test("a newer unarchive event wins over a late archive completion", async function () {
+    let release;
+    const pending = new Promise(function (resolve) { release = resolve; });
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: "ses_live", time: { created: 1, updated: NOW - 2 * HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+    ], [pending]);
+    const write = ctrl.archive(ctrl.rows()[0]);
+    await settle();
+    assert.equal(ctrl.state.restoring, "ses_live");
+    ctrl.handleEvent({ type: "session.unarchived", serverId: "local", data: { sessionID: "ses_live" } });
+    release(ARCHIVED_OK);
+    assert.equal(await write, true);
+    assert.equal(ctrl.state.items[0].archived, false, "the newer unarchive is not reversed");
+    assert.equal(deps.archives().length, 0);
     assert.equal(ctrl.state.restoring, null);
 });
 

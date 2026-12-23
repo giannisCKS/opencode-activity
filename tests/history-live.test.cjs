@@ -507,7 +507,11 @@ function boot(options) {
         delete require.cache[require.resolve(file)];
     }
     const register = require(path.join(PLUGIN, "history-entry.js"));
-    register(ctx, typeof o.onRestored === "function" ? o.onRestored : undefined);
+    register(
+        ctx,
+        typeof o.onRestored === "function" ? o.onRestored : undefined,
+        typeof o.onArchived === "function" ? o.onArchived : undefined
+    );
     return h;
 }
 
@@ -1892,6 +1896,290 @@ test("a delayed row readback after an ambiguous outcome cannot cross a newer arc
     env = h.env();
     assert.equal(patches, 1, "a newer archive transition during the row readback prevents the PATCH");
     assert.equal(env.rows[0].archived, true);
+    assert.equal(env.restoring, null);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Archive success, failures and stale completions
+
+test("a confirmed archive calls onArchived with the id, updates live filters and never opens it", async function () {
+    const archived = [];
+    const patch = deferred();
+    const h = boot({
+        onArchived: function (id) {
+            archived.push(id);
+        },
+        respond: function (method, p) {
+            if (method === "GET" && p === "local:/api/project?archived=true") {
+                return projectOk();
+            }
+            if (method === "GET" && p.indexOf("local:/api/session?") === 0) {
+                return reply(page([
+                    session({ id: "ses_a", title: "Alpha", time: { created: 1, updated: NOW - HOUR } }),
+                    session({ id: "ses_b", title: "Beta", time: { created: 1, updated: NOW - 2 * HOUR } }),
+                ], null));
+            }
+            if (method === "PATCH" && p === "local:/api/session/ses_a") {
+                return patch.promise;
+            }
+            return reply(null, 404);
+        },
+    });
+    await h.open();
+    let env = h.env();
+    assert.equal(typeof env.archive, "function", "the environment exposes archive alongside restore");
+    assert.equal(typeof env.restore, "function", "the environment still exposes restore");
+    env.setStatus("active");
+    env = h.env();
+    assert.deepEqual(env.rows.map(function (r) { return r.id; }), ["ses_a", "ses_b"]);
+
+    env.archive(env.rows[0]);
+    await flush(2);
+    env = h.env();
+    assert.equal(env.restoring, "ses_a");
+    assert.deepEqual(h.writes(), [{ method: "PATCH", path: "local:/api/session/ses_a", body: { archived: true } }]);
+    assert.equal(env.rows.some(function (r) { return r.id === "ses_a" && !r.archived; }), true, "no optimistic flip");
+    // The shared busy mark blocks a second row's archive too.
+    env.archive(env.rows.find(function (r) { return r.id === "ses_b"; }));
+    await flush(2);
+    assert.equal(h.writes().length, 1);
+
+    patch.resolve(reply(null, 204));
+    await flush();
+    env = h.env();
+    assert.equal(env.restoring, null);
+    assert.deepEqual(archived, ["ses_a"]);
+    assert.deepEqual(env.rows.map(function (r) { return r.id; }), ["ses_b"], "the archived row leaves the Active view");
+    assert.equal(env.status, "active");
+    assert.deepEqual(h.tabsOpened, [], "archive never auto-opens the session");
+
+    env.setStatus("all");
+    env = h.env();
+    assert.equal(env.rows.find(function (r) { return r.id === "ses_a"; }).archived, true);
+    env.setStatus("archived");
+    env = h.env();
+    assert.deepEqual(env.rows.map(function (r) { return r.id; }), ["ses_a"], "the confirmed row appears in Archived");
+});
+
+test("archive failures map to safe archive catalog errors and only unknown outcomes offer Retry", async function () {
+    const cases = [
+        { status: 200, ok: true, description: "history.archiveInvalid", retry: false, archived: false },
+        { status: 400, ok: false, description: "history.archiveInvalid", retry: false, archived: false },
+        { status: 403, ok: false, description: "history.accessDenied", retry: false, archived: false },
+        { status: 500, ok: false, description: "history.archiveUnknown", retry: true, archived: false },
+    ];
+    for (const c of cases) {
+        const archived = [];
+        const h = boot({
+            onArchived: function (id) {
+                archived.push(id);
+            },
+            respond: function (method, p) {
+                if (method === "GET" && p === "local:/api/project?archived=true") {
+                    return projectOk();
+                }
+                if (method === "GET" && p.indexOf("local:/api/session?") === 0) {
+                    return reply(page([
+                        session({ id: "ses_a", title: "Alpha", time: { created: 1, updated: NOW - HOUR } }),
+                    ], null));
+                }
+                if (method === "PATCH" && p === "local:/api/session/ses_a") {
+                    return c.ok ? { ok: true, status: c.status, json: { ok: true } } : reply(null, c.status);
+                }
+                return reply(null, 404);
+            },
+        });
+        await h.open();
+        let env = h.env();
+        env.archive(env.rows[0]);
+        await flush();
+        env = h.env();
+        assert.equal(h.toasts.length, 1, String(c.status));
+        assert.equal(h.toasts[0].title, "history.archive.failed", String(c.status));
+        assert.equal(h.toasts[0].description, c.description, String(c.status));
+        const action = h.toasts[0].actions && h.toasts[0].actions.find(function (a) { return typeof a.run === "function"; });
+        assert.equal(action != null, c.retry, String(c.status));
+        assert.deepEqual(archived, [], String(c.status));
+        assert.equal(env.rows[0].archived, c.archived, String(c.status));
+        assert.equal(env.restoring, null, String(c.status));
+    }
+});
+
+test("an archive 404 missing row maps to history.archiveMissing and is removed without Retry", async function () {
+    const archived = [];
+    const h = boot({
+        onArchived: function (id) {
+            archived.push(id);
+        },
+        respond: function (method, p) {
+            if (method === "GET" && p === "local:/api/project?archived=true") {
+                return projectOk();
+            }
+            if (method === "GET" && p.indexOf("local:/api/session?") === 0) {
+                return reply(page([
+                    session({ id: "ses_a", title: "Alpha", time: { created: 1, updated: NOW - HOUR } }),
+                ], null));
+            }
+            if (method === "GET" && p === "local:/api/session/ses_a") {
+                return reply(null, 404);
+            }
+            if (method === "PATCH" && p === "local:/api/session/ses_a") {
+                return reply(null, 404);
+            }
+            return reply(null, 404);
+        },
+    });
+    await h.open();
+    let env = h.env();
+    env.archive(env.rows[0]);
+    await flush();
+    env = h.env();
+    assert.deepEqual(env.rows, [], "a missing target leaves the list");
+    assert.equal(h.toasts.length, 1);
+    assert.equal(h.toasts[0].title, "history.archive.failed");
+    assert.equal(h.toasts[0].description, "history.archiveMissing");
+    assert.equal(h.toasts[0].actions.length, 0, "a missing target is not retried");
+    assert.deepEqual(archived, []);
+});
+
+test("a dropped archive retry re-reads the target first and succeeds once after reconnect", async function () {
+    const archived = [];
+    let patches = 0;
+    let detailReads = 0;
+    const current = session({ id: "ses_a", title: "Alpha", time: { created: 1, updated: NOW - HOUR } });
+    const h = boot({
+        onArchived: function (id) {
+            archived.push(id);
+        },
+        respond: function (method, p) {
+            if (method === "GET" && p === "local:/api/project?archived=true") {
+                return projectOk();
+            }
+            if (method === "GET" && p.indexOf("local:/api/session?") === 0) {
+                return reply(page([current], null));
+            }
+            if (method === "GET" && p === "local:/api/session/ses_a") {
+                detailReads += 1;
+                return detail(current);
+            }
+            if (method === "PATCH" && p === "local:/api/session/ses_a") {
+                patches += 1;
+                if (patches === 1) {
+                    throw new Error("connection dropped");
+                }
+                return reply(null, 204);
+            }
+            return reply(null, 404);
+        },
+    });
+    await h.open();
+    let env = h.env();
+    env.archive(env.rows[0]);
+    await flush();
+    env = h.env();
+    assert.equal(patches, 1);
+    assert.equal(h.toasts.length, 1);
+    assert.equal(h.toasts[0].description, "history.archiveUnknown");
+    const action = h.toasts[0].actions.find(function (a) { return typeof a.run === "function"; });
+    assert.ok(action);
+
+    action.run();
+    await flush();
+    env = h.env();
+    assert.equal(detailReads, 1, "retry reads the exact local target before writing");
+    const detailIndex = h.requests.findIndex(function (r) {
+        return r.method === "GET" && r.path === "local:/api/session/ses_a";
+    });
+    const lastPatch = h.requests.map(function (r) { return r.method; }).lastIndexOf("PATCH");
+    assert.ok(detailIndex >= 0 && detailIndex < lastPatch, "the readback precedes the retry write");
+    assert.equal(patches, 2);
+    assert.deepEqual(archived, ["ses_a"]);
+    assert.equal(env.rows[0].archived, true);
+    assert.equal(env.restoring, null);
+    assert.deepEqual(h.tabsOpened, []);
+});
+
+test("a denied local scope fails archive and restore closed without sending a PATCH", async function () {
+    const archived = [];
+    const restored = [];
+    const h = boot({
+        onArchived: function (id) {
+            archived.push(id);
+        },
+        onRestored: function (id) {
+            restored.push(id);
+        },
+        onEvent: function () {
+            throw new Error("local subscription scope denied");
+        },
+        respond: function (method, p) {
+            if (method === "GET" && p === "local:/api/project?archived=true") {
+                return projectOk();
+            }
+            if (method === "GET" && p.indexOf("local:/api/session?") === 0) {
+                return reply(page([
+                    session({ id: "ses_live", title: "Live", time: { created: 1, updated: NOW - HOUR } }),
+                    session({ id: "ses_arch", title: "Archived", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } }),
+                ], null));
+            }
+            return reply(null, 404);
+        },
+    });
+    await h.open();
+    let env = h.env();
+    env.archive(env.rows.find(function (r) { return r.id === "ses_live"; }));
+    await flush();
+    env = h.env();
+    env.restore(env.rows.find(function (r) { return r.id === "ses_arch"; }));
+    await flush();
+    env = h.env();
+    assert.deepEqual(h.writes(), [], "no PATCH is attempted under denied local scope");
+    assert.deepEqual(archived, []);
+    assert.deepEqual(restored, []);
+    assert.equal(env.rows.find(function (r) { return r.id === "ses_live"; }).archived, false);
+    assert.equal(env.rows.find(function (r) { return r.id === "ses_arch"; }).archived, true);
+    assert.equal(h.toasts.length, 2);
+    assert.equal(h.toasts[0].title, "history.archive.failed");
+    assert.equal(h.toasts[0].description, "history.accessDenied");
+    assert.equal(h.toasts[1].title, "history.unarchive.failed");
+    assert.equal(h.toasts[1].description, "history.accessDenied");
+});
+
+test("a newer unarchive event wins over a late archive completion in the dialog", async function () {
+    const archived = [];
+    const patch = deferred();
+    const h = boot({
+        onArchived: function (id) {
+            archived.push(id);
+        },
+        respond: function (method, p) {
+            if (method === "GET" && p === "local:/api/project?archived=true") {
+                return projectOk();
+            }
+            if (method === "GET" && p.indexOf("local:/api/session?") === 0) {
+                return reply(page([
+                    session({ id: "ses_a", title: "Alpha", time: { created: 1, updated: NOW - HOUR } }),
+                ], null));
+            }
+            if (method === "PATCH" && p === "local:/api/session/ses_a") {
+                return patch.promise;
+            }
+            return reply(null, 404);
+        },
+    });
+    await h.open();
+    let env = h.env();
+    env.archive(env.rows[0]);
+    await flush(2);
+    assert.equal(h.writes().length, 1);
+
+    h.fire("session.unarchived", localEvent("session.unarchived", { sessionID: "ses_a" }));
+    await flush();
+    patch.resolve(reply(null, 204));
+    await flush();
+    env = h.env();
+    assert.equal(env.rows.find(function (r) { return r.id === "ses_a"; }).archived, false);
+    assert.deepEqual(archived, [], "the newer event suppresses the stale archive callback");
     assert.equal(env.restoring, null);
 });
 

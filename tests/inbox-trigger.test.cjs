@@ -24,7 +24,7 @@ const PLUGIN = STAGE;
 const INIT = path.join(PLUGIN, "init.js");
 const NOW = 1765000000000;
 const model = require(path.join(PLUGIN, "model.js"));
-const recorded = { envs: [], restore: null };
+const recorded = { envs: [], restore: null, archive: null };
 
 // ---------------------------------------------------------------------------------------------
 // Stubs
@@ -102,8 +102,9 @@ Module._load = function (request, parent, isMain) {
         return require(path.join(PLUGIN, "reply.js"));
     }
     if (request === "@self/history-entry") {
-        return function (_ctx, onRestored) {
+        return function (_ctx, onRestored, onArchived) {
             recorded.restore = typeof onRestored === "function" ? onRestored : null;
+            recorded.archive = typeof onArchived === "function" ? onArchived : null;
         };
     }
     return originalLoad.call(this, request, parent, isMain);
@@ -483,6 +484,7 @@ function boot(options) {
         stores.buttonPosition = storeValue(o.position);
     }
     recorded.restore = null;
+    recorded.archive = null;
     delete require.cache[require.resolve(INIT)];
     require(INIT)(ctx);
     return h;
@@ -4512,6 +4514,149 @@ test("a confirmed History restore is navigation-only until a fresh read and reje
     env.decide(fresh.blocked, "always");
     await settle(h);
     assert.equal(posts.length, 1, "only the new confirmed control acts");
+});
+
+test("a confirmed History archive promptly suppresses the active family and revokes stale authority through a stale read", async function () {
+    const root = localSession("aroot", { status: "idle" });
+    const child = localSession("achild", { parentId: "aroot", status: "idle" });
+    const permissions = [permissionItem("p_hist_archive", "achild")];
+    const posts = [];
+    const h = await booted({
+        sessions: [root, child],
+        position: "header",
+        respond: liveRespond([root, child], {
+            permissions: permissions,
+            request: function (method, path, body) {
+                if (method === "POST") {
+                    posts.push({ path: path, body: body });
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        }),
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    const oldEntry = entryFor(sec, "p_hist_archive");
+    assert.ok(oldEntry);
+    const oldBlocked = oldEntry.blocked;
+    assert.equal(typeof recorded.archive, "function", "the History archive callback was registered");
+
+    // Hold a read begun before the History completion: its stale answer still lists the live family.
+    const stale = deferred();
+    let held = false;
+    h.respond = function (method, path, body) {
+        if (method === "GET" && path.indexOf("local:/api/session?") === 0 && !held) {
+            held = true;
+            return stale.promise;
+        }
+        return liveRespond([root, child], {
+            permissions: permissions,
+            request: function (m, p, b) {
+                if (m === "POST") {
+                    posts.push({ path: p, body: b });
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        })(method, path, body);
+    };
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "achild" } });
+    await tick();
+    assert.equal(held, true, "the stale read is in flight");
+
+    recorded.archive("achild");
+    sec = sectionsOf(h);
+    assert.equal(entryFor(sec, "p_hist_archive"), null, "the active family leaves Catch up at once");
+    assert.deepEqual(sec.needs, []);
+    const pending = pendingFor(sec, "p_hist_archive");
+    assert.ok(pending, "the pending request moves to archived navigation-only");
+    assert.equal(pending.session.id, "achild");
+    assert.equal(pending.blocked.id, "p_hist_archive");
+    assert.equal(sec.unread, 0);
+    let env = envOf(h);
+    env.decide(oldBlocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "the stale request authority never POSTs after History archive");
+    assert.deepEqual(writes(h), [], "the History archive callback performs no write");
+
+    stale.resolve({ ok: true, status: 200, json: { data: [root, child] } });
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.equal(entryFor(sec, "p_hist_archive"), null, "the stale read cannot restore the active claim");
+    assert.ok(pendingFor(sec, "p_hist_archive"), "the archived pending row survives the stale read");
+    assert.deepEqual(writes(h), [], "no PATCH or POST follows the stale read");
+});
+
+test("a deletedIds tombstone cannot be erased by History archive or restore callbacks", async function () {
+    const root = localSession("droot", { status: "idle" });
+    const permissions = [permissionItem("p_del_restore", "droot")];
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], { permissions: permissions }),
+    });
+    await settle(h);
+    assert.ok(entryFor(sectionsOf(h), "p_del_restore"));
+
+    fire(h, "session.deleted", { type: "session.deleted", serverId: "local", data: { sessionID: "droot" } });
+    let sec = sectionsOf(h);
+    assert.deepEqual(sec.recent, [], "deletion removes the session at once");
+    assert.equal(entryFor(sec, "p_del_restore"), null);
+    // Reads fail after the delete, so only the History callback itself could clear the tombstone.
+    h.respond = function () {
+        return { ok: false, status: 503, json: null };
+    };
+    recorded.restore("droot");
+    sec = sectionsOf(h);
+    assert.deepEqual(sec.recent, [], "History restore cannot erase the deletion tombstone");
+    assert.equal(sec.needs.some(function (e) { return e.session.id === "droot"; }), false);
+    recorded.archive("droot");
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.deepEqual(sec.recent, [], "the deleted tombstone still wins after the callback's failed read");
+    assert.equal(sec.needs.some(function (e) { return e.session.id === "droot"; }), false);
+    assert.deepEqual(archivedPendingOf(sec), [], "a deleted session is never archived pending");
+    assert.deepEqual(writes(h), []);
+});
+
+test("History callbacks preserve newer local archive and unarchive events", async function () {
+    const root = localSession("nroot", { status: "idle" });
+    const child = localSession("nchild", { parentId: "nroot", status: "idle" });
+    const permissions = [permissionItem("p_newer", "nchild")];
+    const h = await booted({
+        sessions: [root, child],
+        position: "header",
+        respond: liveRespond([root, child], { permissions: permissions }),
+    });
+    await settle(h);
+    assert.ok(entryFor(sectionsOf(h), "p_newer"));
+
+    recorded.archive("nchild");
+    let sec = sectionsOf(h);
+    assert.ok(pendingFor(sec, "p_newer"), "History archive moves the pending claim");
+    assert.equal(entryFor(sec, "p_newer"), null);
+
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "nchild" } });
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.ok(entryFor(sec, "p_newer"), "a newer unarchive event wins over the older History archive callback");
+    assert.deepEqual(archivedPendingOf(sec), []);
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "nchild" } });
+    sec = sectionsOf(h);
+    assert.ok(pendingFor(sec, "p_newer"));
+    recorded.restore("nchild");
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.ok(entryFor(sec, "p_newer"), "History restore returns the pending claim to the live family");
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "nchild" } });
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.ok(pendingFor(sec, "p_newer"), "a newer archive event wins over the older History restore callback");
+    assert.equal(entryFor(sec, "p_newer"), null);
+    assert.deepEqual(writes(h), [], "History callbacks never write to the server");
 });
 
 test("retained cached unknown pending stays navigation-only through archive, unarchive and failed reads", async function () {

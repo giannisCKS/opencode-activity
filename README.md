@@ -82,9 +82,10 @@ hidden read-only fallback, and the plugin never probes by writing.
 
 The allowlist of server writes is deliberately small:
 
-- **Unarchive** from an archived History row: local `PATCH /api/session/<encoded id>` with
-  `{ "archived": false }`, only for the still-current archived row, after an explicit press and a
-  verified `ok` with HTTP 204.
+- **Archive** or **Unarchive** from a History row: the same encoded local
+  `PATCH /api/session/<encoded id>` with `{ "archived": true }` for a confirmed non-archived row or
+  `{ "archived": false }` for a confirmed archived row, only for the still-current row, after an
+  explicit press and a verified `ok` with HTTP 204.
 - **Reply** from the Inbox reply card to a currently confirmed local permission or form request:
   local `POST /api/session/<encoded session id>/permission/<encoded request id>/reply` with
   `{ "decision": ... }`, or
@@ -92,17 +93,17 @@ The allowlist of server writes is deliberately small:
   again verified by `ok` and HTTP 204.
 
 Nothing else is written. There is no generic arbitrary path from the UI, no automatic archive or
-restore, no automatic retry or replay after failure, no archive/delete/mute/snooze action, and no
-remote-server write. Requests are single-flight with bounded timeouts and revalidate the exact owner
-and request before acting; a timeout may have succeeded, so the plugin re-reads the exact local
-target before any explicit retry. Drafts and focus stay on failure and clear only on confirmed
-success. A same-scope restore or reconnect keeps the typed draft but not its authority: focus alone
-never arms Enter, a restored draft's Enter stays blocked until deliberate editing, and an explicit
-Send or edited Enter first validates the exact local pending owner, id and scope before dispatching
-one POST. A changed scope or sibling never inherits a draft. Offline revokes inline authority at
-once, keeps pending rows navigation-only, ignores stale in-flight reads, and refreshes on reconnect;
-archive, restore and disconnect invalidate older callbacks and authorization. Errors use
-status-specific guidance (for example, 401/403 access guidance, 404 existence recheck, 409 form
+restore, no automatic retry or replay after failure, no delete/mute/snooze action, no simulated
+Hide, and no remote-server write. Requests are single-flight with bounded timeouts and revalidate
+the exact owner and request before acting; a timeout may have succeeded, so the plugin re-reads the
+exact local target before any explicit retry. Drafts and focus stay on failure and clear only on
+confirmed success. A same-scope restore or reconnect keeps the typed draft but not its authority:
+focus alone never arms Enter, a restored draft's Enter stays blocked until deliberate editing, and
+an explicit Send or edited Enter first validates the exact local pending owner, id and scope before
+dispatching one POST. A changed scope or sibling never inherits a draft. Offline revokes inline
+authority at once, keeps pending rows navigation-only, ignores stale in-flight reads, and refreshes
+on reconnect; archive, restore and disconnect invalidate older callbacks and authorization. Errors
+use status-specific guidance (for example, 401/403 access guidance, 404 existence recheck, 409 form
 recheck, offline/timeout/5xx reconciliation) and never show a raw response body, request details, or
 exception text.
 
@@ -202,7 +203,7 @@ next page. **Refresh** re-reads from the first page in a fresh walk while keepin
 filters and earlier rows if a page fails; it never writes. Each row shows the title, the project,
 an archive-state badge (**Archived** or **Not archived**), the age it was last updated, and the age
 it was created when the server reports a creation time. An archived row also shows **Unarchive** at
-its end.
+its end, and a confirmed non-archived row shows **Archive** there.
 
 The footer states what the list holds. While pages remain unread it says **"N matching sessions
 loaded"**. Once the walk reaches the end it says **"N matching sessions"**. A failed page keeps the
@@ -217,15 +218,18 @@ by id, deduplicates ids, and marks stale rather than claiming complete when pagi
 uncertain. Closing or reloading gates the subscription so no late response writes or redraws.
 
 Opening a row only opens that session in a tab on its explicit server and never writes. An archived
-row also shows **Unarchive** beside it. Pressing it restores that session through the explicit local
-`PATCH /api/session/<encoded id>` with `{ "archived": false }` call described under
-**Permissions and trust scope**. On confirmed `ok` + 204 the row turns active at once, leaves the
-**Archived** view if open, stays correctly marked in **All**, and never auto-opens. Any other answer
-leaves it archived with status-specific guidance; raw bodies, request details, and exception text
-are never shown. There is no automatic archive, delete, or retry; a timeout is reconciled by
-re-reading the exact local target before any explicit retry. If plugin writes are unavailable, use
-Rune's own session menu or native search → Unarchive guidance; the dialog does not show dead inline
-actions.
+row also shows **Unarchive** beside it, and a confirmed non-archived row shows **Archive** there.
+Pressing either sends the explicit local `PATCH /api/session/<encoded id>` described under
+**Permissions and trust scope** with `{ "archived": false }` to restore or `{ "archived": true }` to
+archive, for that still-current row only. On confirmed `ok` + 204 the row updates its archive state
+at once: an unarchived row turns active and leaves the **Archived** view if open, an archived row
+leaves the **Not archived** view if open, and both stay correctly marked in **All** and never
+auto-open. Any other answer leaves the row's archive state unchanged with status-specific guidance;
+raw bodies, request details, and exception text are never shown. There is no automatic archive or
+restore, delete, or retry; a timeout is reconciled by re-reading the exact local target before any
+explicit retry. If plugin writes are unavailable, use Rune's own session menu or native search
+Unarchive guidance; the dialog does not show dead inline actions. Archive changes OpenCode archive
+state only, never Desktop Hide.
 
 **Recent history** in Settings does not change this dialog.
 
@@ -256,10 +260,10 @@ apply them:
   is used. Native search recovery (Unarchive) exists independently of plugin writes; this plugin
   does not claim it preselects Hidden or Archived.
 
-**No automatic restore:** viewing, opening, searching, events, reconnecting, background refreshes,
-replying, navigation, and enqueueing a user message never issue an archive PATCH. Sending a new
-message into an archived session no longer unarchives it here. Restore only through an explicit
-History **Unarchive** action or Rune's own surface.
+**No automatic archive or restore:** viewing, opening, searching, events, reconnecting, background
+refreshes, replying, navigation, and enqueueing a user message never issue an archive PATCH.
+Sending a new message into an archived session no longer unarchives it here. Archive state changes
+only through an explicit History **Archive** or **Unarchive** action or Rune's own surface.
 
 ## Keyboard
 
@@ -270,7 +274,7 @@ History **Unarchive** action or Rune's own surface.
 | Inbox list | **↑ ↓ Home End** move, **Return** opens the session, **←** opens a waiting session's reply card |
 | Reply card | **↑ ↓** move between answers, **Space** / **Return** pick, **Tab** reaches the text field and Send, **Escape** or **→** goes back to the row; a restored draft needs deliberate typing before **Return** sends, while **Send** validates the current request first |
 | Anywhere | **Browse session history** opens the history dialog (default **⌘⇧H** / **Ctrl+Shift+H**); the shortcut closes it |
-| History dialog | **↓** from the search field moves to the first row; **↑ ↓ Home End** move between rows, **Return** opens the session; **Tab** reaches an archived row's **Unarchive** |
+| History dialog | **↓** from the search field moves to the first row; **↑ ↓ Home End** move between rows, **Return** opens the session; **Tab** reaches an archived row's **Unarchive** or a confirmed non-archived row's **Archive** |
 | History project picker | Type to search; Rune owns Escape, placement and focus return |
 
 Rows, answers, the reply card and the history rows are labelled for screen readers.
@@ -321,11 +325,11 @@ separate authorization.
 ### Candidate scope (0.5.0, phases 1–3)
 
 This candidate covers native handoff guidance and urgent Inbox behaviour, local-only History
-recovery, and explicit local writes declared by `server-write`. It removes automatic restoration on
-enqueue, adds separate navigation-only handling for pending requests in archived sessions, and puts
-the Archived History view behind the filter's overflow rather than a primary tab. It does not add a
-Hide substitute or phase 4 native parity, does not promise effective Hide/Mute state, and does not
-include live grants, installs, publication, or pushes.
+archive state changes, and explicit local writes declared by `server-write`. It removes automatic
+restoration on enqueue, adds separate navigation-only handling for pending requests in archived
+sessions, and puts the Archived History view behind the filter's overflow rather than a primary
+tab. It does not add a Hide substitute or phase 4 native parity, does not promise effective
+Hide/Mute state, and does not include live grants, installs, publication, or pushes.
 
 The installed-build per-row archive controls in the Inbox popover and Recent-range menu are not in
 this source. The **Button position** and **Recent history** settings in this checkout are what the

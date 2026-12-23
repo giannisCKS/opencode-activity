@@ -3584,10 +3584,23 @@ module.exports = plugin.defineWindow(function (ctx) {
         if (restored == null) {
             return;
         }
-        // A confirmed History restore updates the Inbox at once, through stale reads too.
+        // A confirmed History restore updates the Inbox at once, through stale reads too, with
+        // the same state changes as the local unarchived event. A deleted tombstone stays.
         recordOverride(unarchivedIds, archivedIds, restored);
-        delete deletedIds[restored];
         restoreArchivedUnder(restored);
+        rememberDir(sessionDir(restored, localMap()));
+        recompute(true);
+        read();
+    }, function (id) {
+        const archived = str(id);
+        if (archived == null) {
+            return;
+        }
+        // A confirmed History archive updates the Inbox at once, through stale reads too, with
+        // the same state changes as the local archived event. A deleted tombstone stays.
+        recordOverride(archivedIds, unarchivedIds, archived);
+        archivePendingUnder(archived);
+        rememberDir(sessionDir(archived, localMap()));
         recompute(true);
         read();
     });

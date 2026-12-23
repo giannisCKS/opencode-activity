@@ -8,9 +8,9 @@
 // loaded rows, so it never changes the read. While open it listens to exact local lifecycle events
 // (`{ server: "local" }`) so rows, new roots, renames and tombstones update live, refreshes on
 // local reconnect through the same state-preserving refresh, and offers explicit refresh for
-// reconciliation. Its one write is Unarchive, on an archived row's own button: a PATCH
-// of that session with `archived: false`, exactly what the app's session menu sends to restore one.
-// A refused write becomes a safe catalog toast; reconciliation is explicit, never automatic.
+// reconciliation. Its writes are Archive and Unarchive, each on that row's own button: a PATCH
+// of that session with `archived: true` or `archived: false`, exactly what the app's session menu
+// sends. A refused write becomes a safe catalog toast; reconciliation is explicit, never automatic.
 // Project labels come from the app's project list, best effort; a failure there only falls back to
 // folder names.
 
@@ -28,9 +28,10 @@ const TICK = 30;
 // The read's own bound: a hung answer becomes a failed page with Retry, not a stuck dialog.
 const TIMEOUT = 20;
 
-// `ctx` is the window context; `onRestored` is called only after a confirmed restore, so shared
-// state (Inbox/History) can update without waiting for a duplicate event.
-module.exports = function register(ctx, onRestored) {
+// `ctx` is the window context; `onRestored` and `onArchived` are called only after a confirmed
+// restore or archive, so shared state (Inbox/History) can update without waiting for a duplicate
+// event.
+module.exports = function register(ctx, onRestored, onArchived) {
     const Server = ctx.GetService("Server");
     const Dialog = ctx.GetService("Dialog");
     const Popover = ctx.GetService("Popover");
@@ -65,10 +66,11 @@ module.exports = function register(ctx, onRestored) {
     // controller would be a second, pointless Close while the host is already tearing it down.
     let dismissing = false;
     // A remote-origin window can be refused local event subscriptions. Reads and navigation stay
-    // available, but the local restore write fails closed rather than probing denied access.
+    // available, but the local archive/restore writes fail closed rather than probing denied access.
     let localDenied = false;
 
     const restoredCb = typeof onRestored === "function" ? onRestored : null;
+    const archivedCb = typeof onArchived === "function" ? onArchived : null;
 
     const ctrl = history.createController({
         now: function () {
@@ -84,9 +86,10 @@ module.exports = function register(ctx, onRestored) {
         fetch: function (path) {
             return Server.RequestAsync("GET", path, undefined, { timeout: TIMEOUT });
         },
-        // The one write: the same session path and body the app's session menu uses to restore a
-        // session. The allowlist is enforced here too: encoded local session only, archived false
-        // only. A hung write is the read's own timeout, so the button cannot spin forever.
+        // The writes: the same session path and body the app's session menu uses to archive or
+        // restore a session. The allowlist is enforced here too: encoded local session only,
+        // archived true or false only. A hung write is the read's own timeout, so the button
+        // cannot spin forever.
         write: function (path, body) {
             if (localDenied) {
                 return Promise.resolve({ ok: false, status: 403 });
@@ -95,10 +98,10 @@ module.exports = function register(ctx, onRestored) {
                 return Promise.resolve({ ok: false, status: 400 });
             }
             if (body == null || typeof body !== "object" || Array.isArray(body)
-                || Object.keys(body).length !== 1 || body.archived !== false) {
+                || Object.keys(body).length !== 1 || typeof body.archived !== "boolean") {
                 return Promise.resolve({ ok: false, status: 400 });
             }
-            return Server.RequestAsync("PATCH", path, { archived: false }, { timeout: TIMEOUT });
+            return Server.RequestAsync("PATCH", path, { archived: body.archived }, { timeout: TIMEOUT });
         },
         // A failure says so in the catalog's own words and a safe classification, never a raw
         // response or exception. Only an uncertain outcome offers Retry, whose handler re-reads
@@ -129,12 +132,48 @@ module.exports = function register(ctx, onRestored) {
                 actions: actions,
             });
         },
+        onArchiveFailed: function (info) {
+            const code = info != null && typeof info.code === "string" ? info.code : "archiveUnknown";
+            let key = "history.archiveUnknown";
+            if (code === "accessDenied") {
+                key = "history.accessDenied";
+            } else if (code === "archiveMissing") {
+                key = "history.archiveMissing";
+            } else if (code === "archiveInvalid") {
+                key = "history.archiveInvalid";
+            }
+            const actions = [];
+            if (code === "archiveUnknown") {
+                actions.push({
+                    label: I18n.T("history.retry"),
+                    run: function () {
+                        ctrl.retryArchive(info);
+                    },
+                });
+            }
+            Toast.Show({
+                title: I18n.T("history.archive.failed"),
+                description: I18n.T(key),
+                variant: "error",
+                actions: actions,
+            });
+        },
         onRestored: function (id) {
             if (restoredCb == null) {
                 return;
             }
             try {
                 restoredCb(id);
+            } catch (_err) {
+                // A callback failure must not reverse confirmed state or break the dialog.
+            }
+        },
+        onArchived: function (id) {
+            if (archivedCb == null) {
+                return;
+            }
+            try {
+                archivedCb(id);
             } catch (_err) {
                 // A callback failure must not reverse confirmed state or break the dialog.
             }
@@ -392,6 +431,53 @@ module.exports = function register(ctx, onRestored) {
         focusLater("history-row-" + target);
     }
 
+    // A row's archive or restore press. Its completion may only move focus if the user has not
+    // taken focus, searched, moved the row selection or changed a filter while the write ran.
+    function writeRow(item, start) {
+        const id = item != null && typeof item.id === "string" ? item.id : null;
+        const before = ctrl.rows().map(function (row) {
+            return row.id;
+        });
+        const at = id != null ? before.indexOf(id) : -1;
+        const gen = dialogGen;
+        const intent = focusIntent;
+        start(item).then(function (ok) {
+            // A row changed archive state leaves the opposite status view, and its own button with
+            // it. The keyboard then goes to the row that is still there, its next then previous
+            // visible neighbour, and to the search field when the list is empty.
+            if (!ok || id == null || gen !== dialogGen || intent !== focusIntent || !Dialog.IsOpen(DIALOG)) {
+                return;
+            }
+            const rows = ctrl.rows();
+            const ids = rows.map(function (row) {
+                return row.id;
+            });
+            let target = null;
+            if (ids.indexOf(id) !== -1) {
+                target = id;
+            } else if (at !== -1) {
+                for (let i = at + 1; i < before.length; i++) {
+                    if (ids.indexOf(before[i]) !== -1) {
+                        target = before[i];
+                        break;
+                    }
+                }
+                if (target == null) {
+                    for (let i = at - 1; i >= 0; i--) {
+                        if (ids.indexOf(before[i]) !== -1) {
+                            target = before[i];
+                            break;
+                        }
+                    }
+                }
+            }
+            if (target == null && ids.length > 0) {
+                target = ids[0];
+            }
+            focusLater(target != null ? "history-row-" + target : "session-history-search");
+        });
+    }
+
     function env() {
         const rows = ctrl.rows();
         lastRows = rows.map(function (row) {
@@ -436,50 +522,14 @@ module.exports = function register(ctx, onRestored) {
                     });
                 }
             },
-            restore: function (item) {
-                const id = item != null && typeof item.id === "string" ? item.id : null;
-                const before = ctrl.rows().map(function (row) {
-                    return row.id;
+            archive: function (item) {
+                writeRow(item, function (row) {
+                    return ctrl.archive(row);
                 });
-                const at = id != null ? before.indexOf(id) : -1;
-                const gen = dialogGen;
-                // The restore completion may only move focus if the user has not taken focus,
-                // searched, moved the row selection or changed a filter while the write ran.
-                const intent = focusIntent;
-                ctrl.restore(item).then(function (ok) {
-                    // A restored row leaves the Archived view, and its own Unarchive button with it.
-                    // The keyboard then goes to the row that is still there, its next then previous
-                    // visible neighbour, and to the search field when the list is empty.
-                    if (!ok || id == null || gen !== dialogGen || intent !== focusIntent || !Dialog.IsOpen(DIALOG)) {
-                        return;
-                    }
-                    const rows = ctrl.rows();
-                    const ids = rows.map(function (row) {
-                        return row.id;
-                    });
-                    let target = null;
-                    if (ids.indexOf(id) !== -1) {
-                        target = id;
-                    } else if (at !== -1) {
-                        for (let i = at + 1; i < before.length; i++) {
-                            if (ids.indexOf(before[i]) !== -1) {
-                                target = before[i];
-                                break;
-                            }
-                        }
-                        if (target == null) {
-                            for (let i = at - 1; i >= 0; i--) {
-                                if (ids.indexOf(before[i]) !== -1) {
-                                    target = before[i];
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (target == null && ids.length > 0) {
-                        target = ids[0];
-                    }
-                    focusLater(target != null ? "history-row-" + target : "session-history-search");
+            },
+            restore: function (item) {
+                writeRow(item, function (row) {
+                    return ctrl.restore(row);
                 });
             },
             loadMore: function () {

@@ -311,6 +311,7 @@ function envFor(over) {
         move: function () {},
         open: function () {},
         restore: function () {},
+        archive: function () {},
         refresh: function () {},
         loadMore: function () {},
         retry: function () {},
@@ -1586,116 +1587,258 @@ test("an exhausted walk with a status that finds nothing reports nothing and sto
 });
 
 // ---------------------------------------------------------------------------------------------
-// Unarchive
+// Archive and Unarchive
 
-test("only an archived row draws Unarchive, and it is a sibling of the row, never inside it", function () {
+test("confirmed active rows draw Archive and archived rows draw Unarchive, each a sibling chip", function () {
     const tree = viewModule.render(view(), envFor({
         rows: [rowData("live"), rowData("arch", { archived: true })],
     }));
     const buttons = all(tree).filter(function (n) { return n.kind === "button"; });
-    // The dialog's footer carries Refresh; the row's own trailing action is Unarchive alone.
+    // The dialog's footer carries Refresh; each row's own trailing action is Archive or Unarchive.
     assert.equal(buttons.some(function (n) { return n.props.key === "session-history-refresh"; }), true);
     const rowButtons = buttons.filter(function (n) { return n.props.key !== "session-history-refresh"; });
-    assert.deepEqual(rowButtons.map(function (n) { return n.props.key; }), ["history-unarchive-arch"]);
-    const button = rowButtons[0];
-    assert.equal(button.props.text, "history.unarchive");
-    assert.equal(button.props.loading, false);
+    assert.deepEqual(rowButtons.map(function (n) { return n.props.key; }), ["history-archive-live", "history-unarchive-arch"]);
+    assert.equal(byKey(tree, "history-archive-live").props.text, "history.archive");
+    assert.equal(byKey(tree, "history-archive-live").props.loading, false);
+    assert.equal(byKey(tree, "history-archive-live").props.disabled, false);
+    assert.equal(byKey(tree, "history-unarchive-arch").props.text, "history.unarchive");
+    assert.equal(byKey(tree, "history-unarchive-arch").props.loading, false);
+    assert.equal(byKey(tree, "history-unarchive-arch").props.disabled, false);
     assert.equal(byKey(tree, "history-row-arch").children.some(function (n) { return n.props && n.props.key === "session-history-refresh"; }), false);
 
-    // The button is beside the row frame, not among its children: a nested press would open the
-    // session as well.
-    const rowFrame = byKey(tree, "history-row-arch");
-    assert.equal(parentOf(tree, button) !== rowFrame, true);
-    assert.equal(rowFrame.children.some(function (n) { return n.kind === "button"; }), false);
-    const slot = byKey(tree, "history-slot-arch");
-    // The button sits in its chip: a non-interactive wrapper carrying the archive-chip tokens,
-    // with no handlers of its own, as the slot's second child beside the row.
-    const chip = byKey(tree, "history-unarchive-chip-arch");
-    assert.equal(parentOf(tree, chip), slot);
-    assert.equal(parentOf(tree, button), chip);
-    assert.equal(chip.props.fill, "surface-1");
-    assert.equal(chip.props.border, "border-weak");
-    assert.equal(chip.props.radius, 4);
-    assert.equal(chip.props.shrink, false);
-    assert.equal(chip.props.role, undefined);
-    assert.equal(chip.props.onPress, undefined);
-    assert.equal(chip.props.onKey, undefined);
-    assert.equal(button.props.variant, "ghost-muted");
-    assert.equal(button.props.shrink, undefined);
-    // The row lives in the slot too, inside its own width cell, so both share one line.
-    assert.equal(parentOf(tree, parentOf(tree, rowFrame)), slot);
+    // Both actions are beside their row frame, not among its children: a nested press would open
+    // the session as well. Each sits in the same non-interactive chip wrapper with no handlers of
+    // its own, as the slot's second child beside the row.
+    for (const pair of [["live", "archive"], ["arch", "unarchive"]]) {
+        const id = pair[0];
+        const action = pair[1];
+        const rowFrame = byKey(tree, "history-row-" + id);
+        const button = byKey(tree, "history-" + action + "-" + id);
+        assert.equal(parentOf(tree, button) !== rowFrame, true);
+        assert.equal(rowFrame.children.some(function (n) { return n.kind === "button"; }), false);
+        const slot = byKey(tree, "history-slot-" + id);
+        const chip = byKey(tree, "history-" + action + "-chip-" + id);
+        assert.equal(parentOf(tree, chip), slot);
+        assert.equal(parentOf(tree, button), chip);
+        assert.equal(chip.props.fill, "surface-1");
+        assert.equal(chip.props.border, "border-weak");
+        assert.equal(chip.props.radius, 4);
+        assert.equal(chip.props.shrink, false);
+        assert.equal(chip.props.role, undefined);
+        assert.equal(chip.props.onPress, undefined);
+        assert.equal(chip.props.onKey, undefined);
+        assert.equal(button.props.variant, "ghost-muted");
+        assert.equal(button.props.shrink, undefined);
+        // The row lives in the slot too, inside its own width cell, so both share one line.
+        assert.equal(parentOf(tree, parentOf(tree, rowFrame)), slot);
+    }
 
-    // An active row keeps exactly the old shape: no slot, no button.
-    assert.equal(byKey(tree, "history-slot-live"), undefined);
-    assert.equal(all(tree).some(function (n) { return n.props && n.props.key === "history-unarchive-live"; }), false);
+    // Only a confirmed boolean archive state gets an action: an unknown state stays read-only
+    // with no slot and no button of either kind.
+    for (const bad of [undefined, null, "yes"]) {
+        const unknown = viewModule.render(view(), envFor({ rows: [rowData("u", { archived: bad })] }));
+        assert.equal(all(unknown).some(function (n) { return n.props && /^history-(un)?archive-/.test(String(n.props.key)); }), false, String(bad));
+        assert.equal(byKey(unknown, "history-slot-u"), undefined, String(bad));
+    }
 });
 
-test("Unarchive's press restores that row and never opens the session", function () {
+test("Archive and Unarchive presses act on their own row and never open the session", function () {
+    const archived = [];
     const restored = [];
     const opened = [];
     const tree = viewModule.render(view(), envFor({
-        rows: [rowData("arch", { archived: true })],
+        rows: [rowData("live"), rowData("arch", { archived: true })],
+        archive: function (item) { archived.push(item.id); },
         restore: function (item) { restored.push(item.id); },
         open: function (item) { opened.push(item.id); },
     }));
-    const button = byKey(tree, "history-unarchive-arch");
-    button.props.onPress();
+    byKey(tree, "history-archive-live").props.onPress();
+    assert.deepEqual(archived, ["live"]);
+    assert.deepEqual(restored, []);
+    assert.deepEqual(opened, []);
+    byKey(tree, "history-unarchive-arch").props.onPress();
+    assert.deepEqual(archived, ["live"]);
     assert.deepEqual(restored, ["arch"]);
     assert.deepEqual(opened, []);
 });
 
-test("while a restore runs its button is loading, other rows are inert, and the row stays", function () {
-    const tree = viewModule.render(view(), envFor({
-        rows: [rowData("arch", { archived: true }), rowData("other", { archived: true })],
-        restoring: "arch",
-    }));
-    const busy = byKey(tree, "history-unarchive-arch");
-    // The busy row shows the host's loader; the rest stay drawn but take no press until it settles.
+test("while one write runs its action is loading, every other row's action is inert, and rows stay", function () {
+    const rows = [rowData("arch", { archived: true }), rowData("live"), rowData("other", { archived: true })];
+
+    // Restoring an archived row: its Unarchive is busy; the active row's Archive is disabled.
+    const restoringTree = viewModule.render(view(), envFor({ rows: rows, restoring: "arch" }));
+    let busy = byKey(restoringTree, "history-unarchive-arch");
     assert.equal(busy.props.loading, true);
     assert.equal(busy.props.disabled, false);
-    const idle = byKey(tree, "history-unarchive-other");
+    let live = byKey(restoringTree, "history-archive-live");
+    assert.equal(live.props.loading, false);
+    assert.equal(live.props.disabled, true);
+    let idle = byKey(restoringTree, "history-unarchive-other");
     assert.equal(idle.props.loading, false);
     assert.equal(idle.props.disabled, true);
-    // The row itself is still drawn, still archived, and still labelled as such.
-    const rowFrame = byKey(tree, "history-row-arch");
+    let rowFrame = byKey(restoringTree, "history-row-arch");
     assert.ok(rowFrame);
     assert.match(rowFrame.props.label, /history\.status\.archived/);
+
+    // Archiving an active row: its Archive is busy; both archived rows stay drawn but inert.
+    const archivingTree = viewModule.render(view(), envFor({ rows: rows, restoring: "live" }));
+    busy = byKey(archivingTree, "history-archive-live");
+    assert.equal(busy.props.loading, true);
+    assert.equal(busy.props.disabled, false);
+    for (const key of ["history-unarchive-arch", "history-unarchive-other"]) {
+        assert.equal(byKey(archivingTree, key).props.loading, false, key);
+        assert.equal(byKey(archivingTree, key).props.disabled, true, key);
+    }
+    rowFrame = byKey(archivingTree, "history-row-live");
+    assert.ok(rowFrame);
+    assert.match(rowFrame.props.label, /history\.status\.active/);
 });
 
-test("the Unarchive label names its session and its visible text stays short", function () {
+test("Archive and Unarchive labels name their session and visible text stays short", function () {
     const I18n = recordingI18n();
     const tree = viewModule.render(view(), envFor({
         I18n: I18n,
-        rows: [rowData("arch", { archived: true, title: "Release notes" })],
+        rows: [rowData("live", { title: "Release notes" }), rowData("arch", { archived: true, title: "Old notes" })],
     }));
-    const button = byKey(tree, "history-unarchive-arch");
-    assert.equal(button.props.text, "history.unarchive");
-    const label = I18n.said.find(function (c) { return c.key === "history.unarchive.label"; });
-    assert.ok(label);
-    assert.equal(label.args.title, "Release notes");
-    // An untitled archived session still names itself in the accessible label.
+    assert.equal(byKey(tree, "history-archive-live").props.text, "history.archive");
+    assert.equal(byKey(tree, "history-unarchive-arch").props.text, "history.unarchive");
+    const archiveLabel = I18n.said.find(function (c) { return c.key === "history.archive.label"; });
+    const unarchiveLabel = I18n.said.find(function (c) { return c.key === "history.unarchive.label"; });
+    assert.ok(archiveLabel);
+    assert.ok(unarchiveLabel);
+    assert.equal(archiveLabel.args.title, "Release notes");
+    assert.equal(unarchiveLabel.args.title, "Old notes");
+    // Untitled sessions still name themselves in each accessible label.
     const untitled = recordingI18n();
-    viewModule.render(view(), envFor({ I18n: untitled, rows: [rowData("u", { archived: true, title: "" })] }));
+    viewModule.render(view(), envFor({
+        I18n: untitled,
+        rows: [rowData("u_live", { title: "" }), rowData("u_arch", { archived: true, title: "" })],
+    }));
+    assert.equal(untitled.said.find(function (c) { return c.key === "history.archive.label"; }).args.title, "history.untitled");
     assert.equal(untitled.said.find(function (c) { return c.key === "history.unarchive.label"; }).args.title, "history.untitled");
 });
 
-test("a restored row's next draw is an active row with no Unarchive button", function () {
-    // The controller mutates the row it holds; the same object drawn again reads active.
-    let drawn = 0;
-    const env = envFor({
-        rows: [],
-        restore: function () {
-            drawn += 1;
-        },
-    });
-    const item = rowData("arch", { archived: true });
+test("a row's next draw after Archive or Unarchive flips its action and status", function () {
+    // The controller mutates the row it holds; the same object drawn again reads its new state.
+    const env = envFor({ rows: [] });
+    const item = rowData("live");
     env.rows = [item];
     let tree = viewModule.render(view(), env);
-    assert.ok(byKey(tree, "history-unarchive-arch"));
+    assert.ok(byKey(tree, "history-archive-live"));
+    assert.equal(byKey(tree, "history-unarchive-live"), undefined);
+    assert.equal(texts(tree).includes("history.status.active"), true);
+    item.archived = true;
+    tree = viewModule.render(view(), env);
+    assert.equal(byKey(tree, "history-archive-live"), undefined);
+    assert.ok(byKey(tree, "history-unarchive-live"));
+    assert.equal(texts(tree).includes("history.status.archived"), true);
     item.archived = false;
     tree = viewModule.render(view(), env);
-    assert.equal(byKey(tree, "history-unarchive-arch"), undefined);
+    assert.ok(byKey(tree, "history-archive-live"));
+    assert.equal(byKey(tree, "history-unarchive-live"), undefined);
     assert.equal(texts(tree).includes("history.status.active"), true);
+});
+
+test("rendered History rows show native Archive and Unarchive with separate activation, shared busy and help", function () {
+    const catalog = JSON.parse(fs.readFileSync(path.join(PLUGIN, "locales", "en.json"), "utf8"));
+    // Render with the real English catalog instead of literal keys: the proof sees what a reader
+    // sees, including accessible names and help copy.
+    const I18n = {
+        T: function (key, args) {
+            const template = catalog[key];
+            if (template == null) {
+                throw new Error("missing catalog key: " + key);
+            }
+            if (args == null) {
+                return template;
+            }
+            return template.replace(/\{\{(\w+)\}\}/g, function (_m, name) {
+                return String(args[name]);
+            });
+        },
+    };
+    const archived = [];
+    const restored = [];
+    const opened = [];
+    const live = rowData("live", { title: "Live work", created: NOW - 86400000, updated: NOW - 3600000 });
+    const arch = rowData("arch", { title: "Archived work", archived: true, created: NOW - 30 * 86400000, updated: NOW - 7200000 });
+    const base = {
+        I18n: I18n,
+        rows: [live, arch],
+        names: { prj_a: "Alpha app" },
+        archive: function (item) { archived.push(item.id); },
+        restore: function (item) { restored.push(item.id); },
+        open: function (item) { opened.push(item.id); },
+    };
+    let tree = viewModule.render(view(), envFor(base));
+
+    // Both native actions and both archive-state badges are visible in catalog words.
+    const rendered = texts(tree);
+    assert.equal(rendered.includes("Not archived"), true);
+    assert.equal(rendered.includes("Archived"), true);
+    const archiveButton = byKey(tree, "history-archive-live");
+    const unarchiveButton = byKey(tree, "history-unarchive-arch");
+    assert.equal(archiveButton.props.text, "Archive");
+    assert.equal(archiveButton.props.label, "Archive Live work");
+    assert.equal(unarchiveButton.props.text, "Unarchive");
+    assert.equal(unarchiveButton.props.label, "Unarchive Archived work");
+    // Help names both native actions and keeps Hide/Mute in Desktop.
+    assert.equal(rendered.includes(catalog["history.hideHelp"]), true);
+    assert.equal(rendered.includes(catalog["history.recoveryHelp"]), true);
+
+    // Keyboard and structure: rows keep arrow movement and Return; each action is a separate
+    // sibling button reached by Tab, with no arrow keys of its own.
+    for (const pair of [["live", "history-archive-live"], ["arch", "history-unarchive-arch"]]) {
+        const rowFrame = byKey(tree, "history-row-" + pair[0]);
+        assert.equal(rowFrame.props.role, "button");
+        assert.deepEqual(rowFrame.props.keys, ["ArrowDown", "ArrowUp", "Home", "End"]);
+        const action = byKey(tree, pair[1]);
+        assert.equal(parentOf(tree, action) !== rowFrame, true);
+        assert.equal(rowFrame.children.some(function (n) { return n.kind === "button"; }), false);
+        assert.equal(action.props.keys, undefined);
+        assert.equal(action.props.onKey, undefined);
+    }
+
+    // Read-only row press opens only; neither archive state changes on open.
+    byKey(tree, "history-row-live").props.onPress();
+    byKey(tree, "history-row-arch").props.onPress();
+    assert.deepEqual(opened, ["live", "arch"]);
+    assert.deepEqual(archived, []);
+    assert.deepEqual(restored, []);
+
+    // Separate activation: Archive hands only its own row to env.archive; Unarchive hands only
+    // its own row to env.restore. Neither opens the session or calls the other action.
+    archiveButton.props.onPress();
+    assert.deepEqual(archived, ["live"]);
+    assert.deepEqual(restored, []);
+    unarchiveButton.props.onPress();
+    assert.deepEqual(archived, ["live"]);
+    assert.deepEqual(restored, ["arch"]);
+    assert.deepEqual(opened, ["live", "arch"]);
+
+    // Shared env.restoring id: the busy row shows the loader, every other action is disabled, and
+    // both rows stay drawn with their current archive words.
+    const busyTree = viewModule.render(view(), envFor(Object.assign({}, base, { restoring: "live" })));
+    assert.equal(byKey(busyTree, "history-archive-live").props.loading, true);
+    assert.equal(byKey(busyTree, "history-archive-live").props.disabled, false);
+    assert.equal(byKey(busyTree, "history-unarchive-arch").props.loading, false);
+    assert.equal(byKey(busyTree, "history-unarchive-arch").props.disabled, true);
+    assert.match(byKey(busyTree, "history-row-live").props.label, /Not archived/);
+    assert.match(byKey(busyTree, "history-row-arch").props.label, /Archived/);
+
+    // Confirmed transitions flip each row's action and status; no Hide/Mute substitute appears.
+    live.archived = true;
+    arch.archived = false;
+    tree = viewModule.render(view(), envFor(base));
+    assert.equal(byKey(tree, "history-archive-live"), undefined);
+    assert.ok(byKey(tree, "history-unarchive-live"));
+    assert.ok(byKey(tree, "history-archive-arch"));
+    assert.equal(byKey(tree, "history-unarchive-arch"), undefined);
+    for (const node of all(tree)) {
+        if (node.kind === "button") {
+            assert.doesNotMatch(String(node.props.key || "") + " " + String(node.props.text || ""), /snooze|delete|\bhide\b|\bmute\b/i);
+        }
+    }
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1783,6 +1926,14 @@ function archivedAndActive() {
     return [
         { id: "ses_live", title: "Live work", projectID: "prj_a", time: { created: 1, updated: NOW - 3600000 }, location: { directory: "/work/alpha" } },
         { id: "ses_arch", title: "Archived work", projectID: "prj_b", time: { created: 1, updated: NOW - 7200000, archived: NOW - 3600000 }, location: { directory: "/work/beta" } },
+    ];
+}
+
+function twoActiveAndArchived() {
+    return [
+        { id: "ses_live", title: "Live work", projectID: "prj_a", time: { created: 1, updated: NOW - 3600000 }, location: { directory: "/work/alpha" } },
+        { id: "ses_other", title: "Other live", projectID: "prj_a", time: { created: 1, updated: NOW - 7200000 }, location: { directory: "/work/alpha" } },
+        { id: "ses_arch", title: "Archived work", projectID: "prj_b", time: { created: 1, updated: NOW - 9000000, archived: NOW - 8000000 }, location: { directory: "/work/beta" } },
     ];
 }
 
@@ -1929,7 +2080,7 @@ test("a restore that fails on transport says the safe generic message and offers
     assert.equal(made.toasts[0].actions[0].label, "history.retry");
 });
 
-test("an ordinary (active) history keeps its old shape: no Unarchive anywhere and no write", async function () {
+test("an ordinary (active) history offers Archive on each row, no Unarchive, and makes no write", async function () {
     const make = statefulServer([
         { id: "ses_a", title: "One", projectID: "prj_a", time: { created: 1, updated: NOW - 3600000 }, location: { directory: "/work/alpha" } },
         { id: "ses_b", title: "Two", projectID: "prj_a", time: { created: 1, updated: NOW - 7200000 }, location: { directory: "/work/alpha" } },
@@ -1938,6 +2089,8 @@ test("an ordinary (active) history keeps its old shape: no Unarchive anywhere an
     const tree = made.spec.render(view(), {});
     assert.deepEqual(historyRowIds(tree), ["ses_a", "ses_b"]);
     assert.equal(all(tree).some(function (n) { return String(n.props && n.props.key || "").indexOf("history-unarchive-") === 0; }), false);
+    assert.ok(byKey(tree, "history-archive-ses_a"));
+    assert.ok(byKey(tree, "history-archive-ses_b"));
     assert.equal(make.calls.some(function (c) { return c.method !== "GET"; }), false);
     // Both rows keep their complete old structure: the lit fill plus two lines.
     const rowFrame = byKey(tree, "history-row-ses_a");
@@ -2043,6 +2196,275 @@ test("a refused restore leaves the keyboard where it was: no focus is moved by a
     const made = await openAgainst(statefulServer(archivedAndActive(), { ok: false, status: 500 }));
     made.calls.length = 0;
     byKey(made.spec.render(view(), {}), "history-unarchive-ses_arch").props.onPress();
+    await tick();
+    await tick();
+    await tick();
+    assert.deepEqual(focusKeys(made.calls), []);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Archive, end to end against a stateful fake server
+
+test("Archive sends the documented PATCH and the row becomes archived at once", async function () {
+    const make = statefulServer(archivedAndActive());
+    const made = await openAgainst(make);
+    let tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_live", "ses_arch"]);
+    assert.ok(byKey(tree, "history-archive-ses_live"));
+    assert.equal(byKey(tree, "history-archive-ses_arch"), undefined);
+
+    byKey(tree, "history-archive-ses_live").props.onPress();
+    await tick();
+    await tick();
+
+    // Exactly one write, of the agreed shape: the app's own server, that session, archived true.
+    const writes = make.calls.filter(function (c) { return c.method === "PATCH"; });
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].path, "local:/api/session/ses_live");
+    assert.deepEqual(writes[0].body, { archived: true });
+    // No tab opened: the button is not the row.
+    assert.equal(made.calls.some(function (c) { return c.kind === "tab.open"; }), false);
+
+    // The row is still listed, now archived, with Unarchive offered instead of Archive.
+    tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_live", "ses_arch"]);
+    assert.equal(byKey(tree, "history-archive-ses_live"), undefined);
+    assert.ok(byKey(tree, "history-unarchive-ses_live"));
+    const rowFrame = byKey(tree, "history-row-ses_live");
+    assert.match(rowFrame.props.label, /history\.status\.archived/);
+    assert.doesNotMatch(rowFrame.props.label, /history\.status\.active/);
+});
+
+test("the refresh after an archive reads the server's own answer, which now says archived", async function () {
+    const make = statefulServer(archivedAndActive());
+    const made = await openAgainst(make);
+    byKey(made.spec.render(view(), {}), "history-archive-ses_live").props.onPress();
+    await tick();
+    await tick();
+
+    // Close and reopen: a fresh walk of the same server, which the PATCH really changed.
+    made.command.run();
+    made.command.run();
+    await tick();
+    await tick();
+    const tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_live", "ses_arch"]);
+    assert.equal(byKey(tree, "history-archive-ses_live"), undefined);
+    assert.ok(byKey(tree, "history-unarchive-ses_live"));
+    assert.match(byKey(tree, "history-row-ses_live").props.label, /history\.status\.archived/);
+});
+
+test("the Active filter empties as rows are archived, with no extra read", async function () {
+    const make = statefulServer(archivedAndActive());
+    const made = await openAgainst(make);
+    let tree = made.spec.render(view(), {});
+    byKey(tree, "session-history-status").props.onChange({ value: "active" });
+    tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_live"]);
+    const reads = make.calls.filter(function (c) { return c.method === "GET"; }).length;
+
+    byKey(tree, "history-archive-ses_live").props.onPress();
+    await tick();
+    await tick();
+    tree = made.spec.render(view(), {});
+    // The archived row leaves the Active view, and its live empty state is named plainly.
+    assert.deepEqual(historyRowIds(tree), []);
+    assert.equal(texts(tree).includes("history.empty.active"), true);
+    // The write is not a read: the loaded pages still stand.
+    assert.equal(make.calls.filter(function (c) { return c.method === "GET"; }).length, reads);
+
+    // Archived now holds both, and the newly archived row offers Unarchive, not Archive.
+    byKey(tree, "session-history-status").props.onChange({ value: "archived" });
+    tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_live", "ses_arch"]);
+    assert.equal(byKey(tree, "history-archive-ses_live"), undefined);
+    assert.ok(byKey(tree, "history-unarchive-ses_live"));
+});
+
+test("a refused archive keeps the row active and shows an error toast whose Retry works", async function () {
+    const make = statefulServer(archivedAndActive(), { ok: false, status: 503 });
+    const made = await openAgainst(make);
+    let tree = made.spec.render(view(), {});
+    byKey(tree, "history-archive-ses_live").props.onPress();
+    await tick();
+    await tick();
+
+    // The row is exactly as it was, still offering Archive.
+    tree = made.spec.render(view(), {});
+    assert.ok(byKey(tree, "history-archive-ses_live"));
+    assert.match(byKey(tree, "history-row-ses_live").props.label, /history\.status\.active/);
+
+    // One safe error toast names only the catalog's own classification: never the raw status,
+    // response body or exception text.
+    assert.equal(made.toasts.length, 1);
+    const toast = made.toasts[0];
+    assert.equal(toast.variant, "error");
+    assert.equal(toast.title, "history.archive.failed");
+    assert.equal(toast.description, "history.archiveUnknown");
+    assert.equal(String(toast.description).includes("503"), false);
+    // It offers Retry, so the uncertain outcome is reachable again without hunting for the row.
+    assert.equal(Array.isArray(toast.actions), true);
+    assert.equal(toast.actions.length, 1);
+    assert.equal(toast.actions[0].label, "history.retry");
+
+    // Retry is the user's own press: it re-reads the exact local target before writing, and the
+    // server now accepts that same session's archive.
+    make.server.RequestAsync = (function (inner) {
+        return async function (method, p, body) {
+            if (method === "PATCH") {
+                make.calls.push({ kind: "request", method: method, path: p, body: body });
+                const id = decodeURIComponent(String(p).slice("local:/api/session/".length));
+                const found = make.store.find(function (s) { return s.id === id; });
+                if (found != null) {
+                    found.time.archived = 1765000000000;
+                }
+                return { ok: true, status: 204, json: null };
+            }
+            return inner(method, p, body);
+        };
+    })(make.server.RequestAsync);
+    const beforeRetry = make.calls.length;
+    toast.actions[0].run();
+    await tick();
+    await tick();
+    const retried = make.calls.slice(beforeRetry).filter(function (c) { return c.kind === "request"; });
+    assert.deepEqual(retried.map(function (c) { return c.method; }), ["GET", "PATCH"]);
+    assert.equal(retried[0].path, "local:/api/session/ses_live");
+    assert.equal(retried[1].path, "local:/api/session/ses_live");
+    assert.deepEqual(retried[1].body, { archived: true });
+    tree = made.spec.render(view(), {});
+    assert.equal(byKey(tree, "history-archive-ses_live"), undefined);
+    assert.ok(byKey(tree, "history-unarchive-ses_live"));
+    assert.match(byKey(tree, "history-row-ses_live").props.label, /history\.status\.archived/);
+});
+
+test("an archive that fails on transport says the safe generic message and offers Retry", async function () {
+    const make = statefulServer(archivedAndActive(), "offline");
+    const made = await openAgainst(make);
+    byKey(made.spec.render(view(), {}), "history-archive-ses_live").props.onPress();
+    await tick();
+    await tick();
+    assert.equal(made.toasts.length, 1);
+    // No raw exception text leaks: the safe classification is the catalog's own message.
+    assert.equal(made.toasts[0].title, "history.archive.failed");
+    assert.equal(made.toasts[0].description, "history.archiveUnknown");
+    assert.equal(String(made.toasts[0].description).includes("offline"), false);
+    assert.equal(made.toasts[0].actions[0].label, "history.retry");
+});
+
+test("while the archive write runs the button shows the host's loader and takes no second press", async function () {
+    const made = fakeCtx([]);
+    const stateful = statefulServer(archivedAndActive());
+    const inner = stateful.server.RequestAsync;
+    let pending = null;
+    stateful.server.RequestAsync = function (method, p, body) {
+        if (method === "PATCH") {
+            stateful.calls.push({ kind: "request", method: method, path: p, body: body });
+            return new Promise(function (resolve) { pending = resolve; });
+        }
+        return inner(method, p, body);
+    };
+    const realGetService = made.ctx.GetService;
+    made.ctx.GetService = function (name) {
+        return name === "Server" ? stateful.server : realGetService(name);
+    };
+    require(path.join(PLUGIN, "history-entry.js"))(made.ctx);
+    made.calls.find(function (c) { return c.kind === "AddCommand"; }).spec.run();
+    await tick();
+    await tick();
+    const spec = made.calls.find(function (c) { return c.kind === "AddDialog"; }).spec;
+
+    byKey(spec.render(view(), {}), "history-archive-ses_live").props.onPress();
+    await tick();
+    // Mid-write: the busy row shows the loader, stays active in its words, and its sibling action
+    // shares the busy guard so it is plainly disabled.
+    let tree = spec.render(view(), {});
+    const busy = byKey(tree, "history-archive-ses_live");
+    assert.equal(busy.props.loading, true);
+    assert.equal(busy.props.disabled, false);
+    assert.match(byKey(tree, "history-row-ses_live").props.label, /history\.status\.active/);
+    assert.equal(byKey(tree, "history-unarchive-ses_arch").props.disabled, true);
+    // A second press while it runs sends nothing.
+    busy.props.onPress();
+    await tick();
+    assert.equal(stateful.calls.filter(function (c) { return c.method === "PATCH"; }).length, 1);
+
+    pending({ ok: true, status: 204, json: null });
+    await tick();
+    await tick();
+    tree = spec.render(view(), {});
+    assert.equal(byKey(tree, "history-archive-ses_live"), undefined);
+    assert.ok(byKey(tree, "history-unarchive-ses_live"));
+    assert.match(byKey(tree, "history-row-ses_live").props.label, /history\.status\.archived/);
+});
+
+test("the retry toast's Retry archives again, and no other surface writes", async function () {
+    const make = statefulServer(archivedAndActive(), { ok: false, status: 500 });
+    const made = await openAgainst(make);
+    byKey(made.spec.render(view(), {}), "history-archive-ses_live").props.onPress();
+    await tick();
+    await tick();
+    const before = make.calls.filter(function (c) { return c.method === "PATCH"; }).length;
+    assert.equal(before, 1);
+
+    // An archived row never offers Archive; only the active row does.
+    const tree = made.spec.render(view(), {});
+    assert.equal(byKey(tree, "history-archive-ses_arch"), undefined);
+    // Retry re-reads the exact local target before answering that same session once more.
+    const beforeRetry = make.calls.length;
+    made.toasts[0].actions[0].run();
+    await tick();
+    await tick();
+    const retried = make.calls.slice(beforeRetry).filter(function (c) { return c.kind === "request"; });
+    assert.deepEqual(retried.map(function (c) { return c.method; }), ["GET", "PATCH"]);
+    assert.equal(retried[0].path, "local:/api/session/ses_live");
+    assert.equal(retried[1].path, "local:/api/session/ses_live");
+    assert.deepEqual(retried[1].body, { archived: true });
+    assert.equal(make.calls.filter(function (c) { return c.method === "PATCH"; }).length, before + 1);
+});
+
+test("after an archive the keyboard lands on a row that is still drawn, or the search field", async function () {
+    // The archived row stays listed in All: the keyboard goes back to it, now archived.
+    const stays = await openAgainst(statefulServer(archivedAndActive()));
+    stays.calls.length = 0;
+    byKey(stays.spec.render(view(), {}), "history-archive-ses_live").props.onPress();
+    await tick();
+    await tick();
+    await tick();
+    assert.deepEqual(focusKeys(stays.calls), ["history-row-ses_live"]);
+
+    // In the Active view with another active row, the archived row vanishes and focus moves to its
+    // still-drawn neighbour.
+    const neighbor = await openAgainst(statefulServer(twoActiveAndArchived()));
+    let tree = neighbor.spec.render(view(), {});
+    byKey(tree, "session-history-status").props.onChange({ value: "active" });
+    tree = neighbor.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_live", "ses_other"]);
+    neighbor.calls.length = 0;
+    byKey(tree, "history-archive-ses_live").props.onPress();
+    await tick();
+    await tick();
+    await tick();
+    assert.deepEqual(focusKeys(neighbor.calls), ["history-row-ses_other"]);
+
+    // In the Active view with nothing else left, the archived row vanishes and the keyboard
+    // returns to the search field rather than to a row that is no longer drawn.
+    const leaves = await openAgainst(statefulServer(archivedAndActive()));
+    tree = leaves.spec.render(view(), {});
+    byKey(tree, "session-history-status").props.onChange({ value: "active" });
+    tree = leaves.spec.render(view(), {});
+    leaves.calls.length = 0;
+    byKey(tree, "history-archive-ses_live").props.onPress();
+    await tick();
+    await tick();
+    await tick();
+    assert.deepEqual(focusKeys(leaves.calls), ["session-history-search"]);
+});
+
+test("a refused archive leaves the keyboard where it was: no focus is moved by a failed write", async function () {
+    const made = await openAgainst(statefulServer(archivedAndActive(), { ok: false, status: 500 }));
+    made.calls.length = 0;
+    byKey(made.spec.render(view(), {}), "history-archive-ses_live").props.onPress();
     await tick();
     await tick();
     await tick();
@@ -2509,23 +2931,33 @@ test("archived recovery keeps bounded row text, stable keyboard and no substitut
     const badge = all(row).find(function (n) { return n.kind === "text" && n.props.text === "history.status.archived"; });
     assert.equal(badge.props.noWrap, true);
 
-    // Unarchive is only on the archived row and is never nested inside the row; Refresh lives in
-    // the footer and More in the header, not in either row.
+    // Unarchive belongs only to the archived row and Archive only to the active row; neither is
+    // nested inside a row, while Refresh lives in the footer and More in the header.
     const buttonKeys = all(tree).filter(function (n) { return n.kind === "button"; }).map(function (n) { return n.props.key; });
-    assert.deepEqual(buttonKeys, ["history-unarchive-arch", "session-history-refresh"]);
+    assert.deepEqual(buttonKeys, ["history-unarchive-arch", "history-archive-live", "session-history-refresh"]);
     assert.equal(row.children.some(function (n) { return n.props && n.props.key === "session-history-refresh"; }), false);
     assert.equal(byKey(tree, "history-unarchive-live"), undefined);
-    const chip = byKey(tree, "history-unarchive-chip-arch");
-    assert.equal(chip.props.shrink, false);
-    const button = byKey(tree, "history-unarchive-arch");
-    assert.equal(parentOf(tree, button), chip);
-    assert.equal(button.props.label, "history.unarchive.label");
+    assert.equal(byKey(tree, "history-archive-arch"), undefined);
+    for (const pair of [["arch", "unarchive"], ["live", "archive"]]) {
+        const id = pair[0];
+        const action = pair[1];
+        const chip = byKey(tree, "history-" + action + "-chip-" + id);
+        assert.equal(chip.props.shrink, false);
+        const button = byKey(tree, "history-" + action + "-" + id);
+        assert.equal(parentOf(tree, button), chip);
+        assert.equal(button.props.label, "history." + action + ".label");
+    }
 
-    // No Hide substitute, Snooze, Archive or Delete action is offered by a button or an overflow
-    // option (the help text may name Hide/Mute, but no control acts on them).
+    // No Hide/Mute substitute, Snooze or Delete action is offered by a button or an overflow
+    // option; the only row actions are the two native archive-state buttons.
+    const nativeActions = new Set(["history-unarchive-arch", "history-archive-live", "session-history-refresh"]);
     for (const node of all(tree)) {
         if (node.kind === "button") {
-            assert.doesNotMatch(String(node.props.key || "") + " " + String(node.props.text || ""), /snooze|delete|\bhide\b|\bmute\b|^(?!.*unarchive).*archive/i);
+            assert.equal(nativeActions.has(node.props.key), true, String(node.props.key));
+            assert.doesNotMatch(String(node.props.key || "") + " " + String(node.props.text || ""), /snooze|delete|\bhide\b|\bmute\b/i);
+            if (node.props.key !== "session-history-refresh") {
+                assert.match(String(node.props.text), /^history\.(un)?archive$/);
+            }
         }
         if (node.kind === "select" && node.props.key === "session-history-overflow") {
             for (const option of node.props.options) {
@@ -2555,6 +2987,10 @@ test("the English catalog has the required plain recovery strings and no interpo
         "history.restoreMissing",
         "history.restoreUnknown",
         "history.restoreInvalid",
+        "history.archive.failed",
+        "history.archiveUnknown",
+        "history.archiveMissing",
+        "history.archiveInvalid",
     ];
     for (const key of required) {
         assert.equal(typeof catalog[key], "string", key);
@@ -2564,12 +3000,21 @@ test("the English catalog has the required plain recovery strings and no interpo
     assert.equal(catalog["history.filter.allStatuses"], "All");
     assert.equal(catalog["history.status.active"], "Not archived");
     assert.equal(catalog["history.status.archived"], "Archived");
+    assert.equal(catalog["history.archive"], "Archive");
+    assert.equal(catalog["history.archive.label"], "Archive {{title}}");
+    assert.equal(catalog["history.unarchive"], "Unarchive");
+    assert.equal(catalog["history.unarchive.label"], "Unarchive {{title}}");
     assert.match(catalog["inbox.hideHelp"], /Hide and Mute/);
     assert.match(catalog["history.hideHelp"], /Hide and Mute/);
     assert.match(catalog["history.hideHelp"], /Desktop/);
-    assert.match(catalog["history.hideHelp"], /Show again/);
+    assert.match(catalog["history.hideHelp"], /Archive/);
+    assert.match(catalog["history.hideHelp"], /Unarchive/);
+    assert.match(catalog["history.recoveryHelp"], /Archive/);
     assert.match(catalog["history.recoveryHelp"], /Unarchive/);
     assert.match(catalog["history.recoveryHelp"], /Search sessions/);
+    // An uncertain archive outcome is not reported as a definite failure.
+    assert.match(catalog["history.archiveUnknown"], /confirm/i);
+    assert.match(catalog["history.archiveUnknown"], /whether/);
     assert.equal(catalog["inbox.partial"].trim() !== "", true);
     assert.equal(catalog["section.archivedPending"].trim() !== "", true);
     // The header More overflow names itself and its Archived recovery option plainly.

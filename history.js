@@ -18,12 +18,13 @@
 // older page or readback cannot reverse a newer event, resurrect a tombstone, or write into a
 // reopened dialog.
 //
-// The one write is restore: an archived row's own button sends `PATCH /api/session/<id>` with
-// `{ archived: false }`, the same path and answer the installed plugin's archive uses
-// (`{ archived: true }` -> HTTP 204). A 204 clears that row's archive state in place, so the list,
-// its counts and the status filter follow immediately without a re-read; any other answer leaves
-// the row as it was and reports a safe failure. One write at a time, and a write that lands after
-// the window closed or reopened writes nothing.
+// The two writes are archive and restore: a confirmed non-archived row's own button sends
+// `PATCH /api/session/<id>` with `{ archived: true }`, and an archived row's sends
+// `{ archived: false }`, the same path and answer the installed plugin's archive uses (HTTP 204).
+// A 204 sets that row's archive state in place, so the list, its counts and the status filter
+// follow immediately without a re-read; any other answer leaves the row as it was and reports a
+// safe failure. One write at a time, and a write that lands after the window closed or reopened
+// writes nothing.
 //
 // The model below takes plain JSON and returns plain rows. The controller takes every window service
 // as an injected function, so it runs under Node with synthetic fixtures and no Rune host.
@@ -456,7 +457,8 @@ function createController(deps) {
         days: 0,
         status: "all",
         query: "",
-        // The session whose restore write (or readback reconciliation) runs, by id, or null.
+        // The session whose archive or restore write (or readback reconciliation) runs, by id,
+        // or null. Both directions share this one busy mark.
         restoring: null,
         // Explicit refresh and pagination-confidence flags for the view.
         refreshing: false,
@@ -482,8 +484,8 @@ function createController(deps) {
     let attemptSeq = 0;
     let eventSeq = 0;
     let restoreAttempt = 0;
-    // Per-target restore bookkeeping: the latest attempt that targeted an id, and whether that
-    // attempt ended with an uncertain outcome that needs an exact readback before another write.
+    // Per-target write bookkeeping shared by archive and restore: the latest attempt that targeted
+    // an id, and whether it ended with an uncertain outcome needing an exact readback first.
     let latestAttempt = Object.create(null);
     let ambiguous = Object.create(null);
     // Bounded readbacks for unknown roots named by events.
@@ -1174,29 +1176,48 @@ function createController(deps) {
         return true;
     }
 
-    // The session's current row, by id: what a restore press must act on, so a stale row object
-    // from an older draw is never written against state the list no longer holds.
+    // The session's current row, by id: what an archive or restore press must act on, so a stale
+    // row object from an older draw is never written against state the list no longer holds.
     function rowById(id) {
         return byId[id] || null;
     }
 
-    function notifyRestored(id, gen) {
+    function notifyWritten(id, gen, target) {
         if (gen !== generation) {
             return;
         }
-        if (typeof deps.onRestored === "function") {
-            try {
-                deps.onRestored(id);
-            } catch (_err) {
-                // A callback failure must not break the dialog or reverse confirmed state.
-            }
+        const fn = target ? deps.onArchived : deps.onRestored;
+        if (typeof fn !== "function") {
+            return;
+        }
+        try {
+            fn(id);
+        } catch (_err) {
+            // A callback failure must not break the dialog or reverse confirmed state.
         }
     }
 
-    function reportRestoreFailure(info) {
-        if (typeof deps.onRestoreFailed === "function") {
-            deps.onRestoreFailed(info);
+    function reportWriteFailure(info, target) {
+        const fn = target ? deps.onArchiveFailed : deps.onRestoreFailed;
+        if (typeof fn === "function") {
+            fn(info);
         }
+    }
+
+    // The direction's own catalog failure codes: restore keeps its established names and archive
+    // names its own, while access denial is shared by both.
+    function failureCode(target, kind) {
+        if (kind === "denied") {
+            return "accessDenied";
+        }
+        const prefix = target ? "archive" : "restore";
+        if (kind === "missing") {
+            return prefix + "Missing";
+        }
+        if (kind === "invalid") {
+            return prefix + "Invalid";
+        }
+        return prefix + "Unknown";
     }
 
     // The target's own lifecycle revision: its last archive/unarchive/delete event. Unrelated
@@ -1213,9 +1234,10 @@ function createController(deps) {
         return rev;
     }
 
-    // Confirm an explicit restore (204 or a readback that says active) on the still-current row.
-    // A newer archive transition for this target or a tombstone wins over this older answer.
-    function confirmRestore(id, startRev) {
+    // Confirm an explicit archive/restore (204 or a readback that already holds the target state)
+    // on the still-current row. A newer opposite archive transition for this target or a tombstone
+    // wins over this older answer.
+    function confirmWrite(id, startRev, target) {
         if (isTombstoned(id)) {
             return false;
         }
@@ -1224,21 +1246,21 @@ function createController(deps) {
             return false;
         }
         const entry = meta[id];
-        if (entry != null && entry.archived != null && entry.archived.rev > startRev && entry.archived.value === true) {
+        if (entry != null && entry.archived != null && entry.archived.rev > startRev && entry.archived.value !== target) {
             return false;
         }
         const rev = ++eventSeq;
-        metaOf(id).archived = { value: false, rev: rev };
-        row.archived = false;
+        metaOf(id).archived = { value: target, rev: rev };
+        row.archived = target;
         return true;
     }
 
-    function reconcileActive(id, readRow, checkStartRev, attempt) {
+    function reconcileState(id, readRow, checkStartRev, attempt, target) {
         if (isTombstoned(id)) {
             return false;
         }
         const entry = meta[id];
-        if (entry != null && entry.archived != null && entry.archived.rev > checkStartRev && entry.archived.value === true) {
+        if (entry != null && entry.archived != null && entry.archived.rev > checkStartRev && entry.archived.value !== target) {
             return false;
         }
         mergeFetched([readRow], { readStartRev: checkStartRev, attempt: attempt });
@@ -1247,8 +1269,8 @@ function createController(deps) {
             return false;
         }
         const rev = ++eventSeq;
-        metaOf(id).archived = { value: false, rev: rev };
-        row.archived = false;
+        metaOf(id).archived = { value: target, rev: rev };
+        row.archived = target;
         return true;
     }
 
@@ -1260,20 +1282,20 @@ function createController(deps) {
         return status === 401 || status === 403;
     }
 
-    function failureInfoFor(id, res, gen, attempt, rev) {
+    function failureInfoFor(id, res, gen, attempt, rev, target) {
         const status = httpStatus(res != null ? res.status : undefined);
-        let code;
+        let kind;
         if (isDeniedResponse(res)) {
-            code = "accessDenied";
+            kind = "denied";
         } else if (res != null && res.ok === true) {
             // A 2xx other than the documented 204 is not an accepted write.
-            code = "restoreInvalid";
+            kind = "invalid";
         } else if (status === 400 || status === 422 || (status != null && status >= 400 && status < 500 && status !== 408 && status !== 409 && status !== 429)) {
-            code = "restoreInvalid";
+            kind = "invalid";
         } else {
-            code = "restoreUnknown";
+            kind = "unknown";
         }
-        return { id: id, status: status, code: code, gen: gen, attempt: attempt, rev: rev };
+        return { id: id, status: status, code: failureCode(target, kind), gen: gen, attempt: attempt, rev: rev };
     }
 
     // Recheck the exact local target before deciding what a 404/409 (or an explicit Retry) means.
@@ -1308,64 +1330,68 @@ function createController(deps) {
         };
     }
 
-    // Still-current action guard for failure reporting: a row deleted or externally restored while
-    // the write ran makes an older failure toast stale, so it is not shown.
-    function stillCurrentArchived(id) {
+    // Still-current action guard for failure reporting: a row deleted or externally moved to the
+    // target state while the write ran makes an older failure toast stale, so it is not shown.
+    function stillCurrentOpposite(id, target) {
         if (isTombstoned(id)) {
             return false;
         }
         const row = byId[id];
-        return row != null && row.archived === true;
+        return row != null && row.archived === !target;
     }
 
     // Record a failed attempt under the target's own current attempt/rev; only an uncertain
-    // outcome (restoreUnknown) requires the next row click or toast retry to read back first.
-    function reportAttemptFailure(id, info, gen, attempt) {
+    // outcome (restoreUnknown/archiveUnknown) requires the next row click or toast retry to read
+    // back first.
+    function reportAttemptFailure(id, info, gen, attempt, target) {
         if (gen !== generation || attempt !== restoreAttempt || latestAttempt[id] !== attempt) {
             return false;
         }
         state.restoring = null;
-        ambiguous[id] = info.code === "restoreUnknown";
+        ambiguous[id] = info.code === failureCode(target, "unknown");
         redraw();
-        reportRestoreFailure(info);
+        reportWriteFailure(info, target);
         return false;
     }
 
     // One readback result handler shared by pre-write and 404/409 rechecks, so both entrypoints
-    // classify missing/denied/invalid/unknown the same way. `stage` decides whether an archived
-    // readback means "still current, write now" (pre) or an unresolved conflict (post).
+    // classify missing/denied/invalid/unknown the same way. `stage` decides whether a row still in
+    // the opposite state means "still current, write now" (pre) or an unresolved conflict (post),
+    // and whether a row that already reached the target state confirms success.
     function finishCheck(id, check, ctx) {
         const gen = ctx.gen;
         const attempt = ctx.attempt;
         const startRev = ctx.startRev;
+        const target = ctx.target;
         const preferred = ctx.status != null ? ctx.status : null;
         if (check.kind === "stale") {
             return { done: true, value: false };
         }
-        if (check.kind === "archived") {
-            if (ctx.stage === "pre") {
-                return { done: false, value: undefined };
+        if (check.kind === "archived" || check.kind === "active") {
+            const reached = (check.kind === "archived") === target;
+            if (!reached) {
+                if (ctx.stage === "pre") {
+                    return { done: false, value: undefined };
+                }
+                const info = {
+                    id: id,
+                    status: preferred,
+                    code: failureCode(target, "unknown"),
+                    gen: gen,
+                    attempt: attempt,
+                    rev: startRev,
+                };
+                return { done: true, value: reportAttemptFailure(id, info, gen, attempt, target) };
             }
-            const info = {
-                id: id,
-                status: preferred,
-                code: "restoreUnknown",
-                gen: gen,
-                attempt: attempt,
-                rev: startRev,
-            };
-            return { done: true, value: reportAttemptFailure(id, info, gen, attempt) };
-        }
-        if (check.kind === "active") {
             if (gen !== generation || attempt !== restoreAttempt || latestAttempt[id] !== attempt) {
                 return { done: true, value: false };
             }
             state.restoring = null;
-            const applied = reconcileActive(id, check.row, check.checkStartRev, check.attempt);
+            const applied = reconcileState(id, check.row, check.checkStartRev, check.attempt, target);
             ambiguous[id] = false;
             redraw();
             if (applied) {
-                notifyRestored(id, gen);
+                notifyWritten(id, gen, target);
             }
             return { done: true, value: applied };
         }
@@ -1377,54 +1403,54 @@ function createController(deps) {
             const info = {
                 id: id,
                 status: preferred != null ? preferred : 404,
-                code: "restoreMissing",
+                code: failureCode(target, "missing"),
                 gen: gen,
                 attempt: attempt,
                 rev: startRev,
             };
-            return { done: true, value: reportAttemptFailure(id, info, gen, attempt) };
+            return { done: true, value: reportAttemptFailure(id, info, gen, attempt, target) };
         }
         if (check.kind === "denied") {
             const info = {
                 id: id,
                 status: check.status != null ? check.status : preferred,
-                code: "accessDenied",
+                code: failureCode(target, "denied"),
                 gen: gen,
                 attempt: attempt,
                 rev: startRev,
             };
-            return { done: true, value: reportAttemptFailure(id, info, gen, attempt) };
+            return { done: true, value: reportAttemptFailure(id, info, gen, attempt, target) };
         }
         if (check.kind === "invalid") {
             const info = {
                 id: id,
                 status: preferred != null ? preferred : check.status,
-                code: "restoreInvalid",
+                code: failureCode(target, "invalid"),
                 gen: gen,
                 attempt: attempt,
                 rev: startRev,
             };
-            return { done: true, value: reportAttemptFailure(id, info, gen, attempt) };
+            return { done: true, value: reportAttemptFailure(id, info, gen, attempt, target) };
         }
         const info = {
             id: id,
             status: check.status != null ? check.status : preferred,
-            code: "restoreUnknown",
+            code: failureCode(target, "unknown"),
             gen: gen,
             attempt: attempt,
             rev: startRev,
         };
-        return { done: true, value: reportAttemptFailure(id, info, gen, attempt) };
+        return { done: true, value: reportAttemptFailure(id, info, gen, attempt, target) };
     }
 
-    // The one write path for both the row's Unarchive press and a failure toast's Retry. A fresh
-    // row press writes directly; a row press after an uncertain outcome and every toast retry read
-    // the exact local target first. Both track a per-target attempt and lifecycle revision: a
-    // newer attempt, a newer archive/unarchive/delete event, or a tombstone makes this attempt
-    // stale (no PATCH, no callback, no toast). A 404/409 write answer takes the same exact readback
-    // in both entrypoints; a successful write requires the documented 204 and only then clears
-    // archive state and notifies `onRestored`.
-    async function runRestore(id, checkFirst) {
+    // The one write path for both row presses (Archive/Unarchive) and a failure toast's Retry. A
+    // fresh row press writes directly; a row press after an uncertain outcome and every toast
+    // retry read the exact local target first. Both track a per-target attempt and lifecycle
+    // revision: a newer attempt, a newer archive/unarchive/delete event, or a tombstone makes this
+    // attempt stale (no PATCH, no callback, no toast). A 404/409 write answer takes the same exact
+    // readback in both entrypoints; a successful write requires the documented 204 and only then
+    // sets the target archive state and notifies `onArchived`/`onRestored`.
+    async function runWrite(id, target, checkFirst) {
         if (state.restoring != null || state.phase !== "ready") {
             return false;
         }
@@ -1432,7 +1458,7 @@ function createController(deps) {
             return false;
         }
         const current = rowById(id);
-        if (current == null || current.archived !== true) {
+        if (current == null || current.archived !== !target) {
             return false;
         }
         const gen = generation;
@@ -1460,6 +1486,7 @@ function createController(deps) {
                 gen: gen,
                 attempt: attempt,
                 startRev: startRev,
+                target: target,
                 stage: "pre",
                 status: check.status,
             });
@@ -1471,14 +1498,14 @@ function createController(deps) {
         if (gen !== generation || attempt !== restoreAttempt || latestAttempt[id] !== attempt) {
             return false;
         }
-        if (lifecycleRev(id) !== startRev || !stillCurrentArchived(id)) {
+        if (lifecycleRev(id) !== startRev || !stillCurrentOpposite(id, target)) {
             state.restoring = null;
             redraw();
             return false;
         }
         let res;
         try {
-            res = await deps.write("local:" + sessionPath(id), { archived: false });
+            res = await deps.write("local:" + sessionPath(id), { archived: target });
         } catch (err) {
             // No raw exception text anywhere: the plugin's own message and a classification.
             res = { ok: false, status: 0, denied: isDeniedError(err) };
@@ -1491,21 +1518,21 @@ function createController(deps) {
         const accepted = res != null && res.ok === true && res.status === 204;
         if (accepted) {
             state.restoring = null;
-            const applied = confirmRestore(id, startRev);
+            const applied = confirmWrite(id, startRev, target);
             ambiguous[id] = false;
             redraw();
             if (applied) {
-                notifyRestored(id, gen);
+                notifyWritten(id, gen, target);
             }
             return true;
         }
         if (lifecycleRev(id) !== startRev) {
-            // A newer archive transition superseded this older failure; no stale toast.
+            // A newer lifecycle transition superseded this older failure; no stale toast.
             state.restoring = null;
             redraw();
             return false;
         }
-        if (!stillCurrentArchived(id)) {
+        if (!stillCurrentOpposite(id, target)) {
             state.restoring = null;
             ambiguous[id] = false;
             redraw();
@@ -1529,17 +1556,20 @@ function createController(deps) {
                 gen: gen,
                 attempt: attempt,
                 startRev: startRev,
+                target: target,
                 stage: "post",
                 status: status,
             });
             return done.value;
         }
-        return reportAttemptFailure(id, failureInfoFor(id, res, gen, attempt, startRev), gen, attempt);
+        return reportAttemptFailure(id, failureInfoFor(id, res, gen, attempt, startRev, target), gen, attempt, target);
     }
 
-    // The row's Unarchive press. A re-press after an uncertain outcome must read the exact target
-    // first, exactly like a toast Retry, so a lost success cannot be written twice.
-    async function restore(row) {
+    // A row press in either direction: the target row must still be held and in the opposite
+    // state, the dialog ready, and no other write in flight. A re-press after an uncertain outcome
+    // must read the exact target first, exactly like a toast Retry, so a lost success cannot be
+    // written twice.
+    async function pressRow(row, target) {
         if (state.restoring != null) {
             return false;
         }
@@ -1551,19 +1581,27 @@ function createController(deps) {
             return false;
         }
         const current = rowById(id);
-        if (current == null || current.archived !== true || isTombstoned(id)) {
+        if (current == null || current.archived !== !target || isTombstoned(id)) {
             return false;
         }
         if (typeof deps.write !== "function") {
             return false;
         }
-        return runRestore(id, ambiguous[id] === true);
+        return runWrite(id, target, ambiguous[id] === true);
+    }
+
+    async function archive(row) {
+        return pressRow(row, true);
+    }
+
+    async function restore(row) {
+        return pressRow(row, false);
     }
 
     // Explicit Retry from a failure toast. Only the still-current attempt and lifecycle revision
-    // for this target may run it: another attempt on this target, an external rearchive, a delete
-    // or a closed/reopened dialog makes the old toast inert (no read and no write).
-    async function retryRestore(info) {
+    // for this target may run it: another attempt on this target, an external archive transition,
+    // a delete or a closed/reopened dialog makes the old toast inert (no read and no write).
+    async function retryWrite(info, target) {
         if (state.restoring != null) {
             return false;
         }
@@ -1587,13 +1625,21 @@ function createController(deps) {
             return false;
         }
         const current = rowById(id);
-        if (current == null || current.archived !== true) {
+        if (current == null || current.archived !== !target) {
             return false;
         }
         if (typeof deps.write !== "function") {
             return false;
         }
-        return runRestore(id, true);
+        return runWrite(id, target, true);
+    }
+
+    async function retryArchive(info) {
+        return retryWrite(info, true);
+    }
+
+    async function retryRestore(info) {
+        return retryWrite(info, false);
     }
 
     function openSession(row) {
@@ -1661,7 +1707,9 @@ function createController(deps) {
         refresh: refresh,
         reconcile: reconcile,
         retry: retry,
+        archive: archive,
         restore: restore,
+        retryArchive: retryArchive,
         retryRestore: retryRestore,
         handleEvent: handleEvent,
         openSession: openSession,
