@@ -708,7 +708,7 @@ test("the scope line is always drawn, so the all-projects/all-archive view is st
     }
 });
 
-test("both filter selects stay native neighbours in one shrinkable toolbar cell", function () {
+test("the toolbar keeps search beside the project picker and aligns three equal native filters", function () {
     const tree = viewModule.render(view(), envFor({}));
     const selects = all(tree).filter(function (n) { return n.kind === "select"; });
     assert.deepEqual(selects.map(function (n) { return n.props.key; }), [
@@ -720,20 +720,408 @@ test("both filter selects stay native neighbours in one shrinkable toolbar cell"
         // Same native control, not a custom menu: labelled, and none of the picker popover machinery.
         assert.equal(typeof select.props.label, "string");
         assert.equal(select.props.menuTrigger, undefined);
-        assert.equal(typeof select.props.w, "number");
+        assert.equal(select.props.w, 120);
+        assert.equal(select.props.h, 28);
+        assert.equal(select.props.grow, 1);
+        assert.equal(select.props.shrink, true);
+        assert.equal(select.props.minW, 112);
     }
-    // Status is drawn before Last updated, in the cell that follows the project trigger's cell, and
-    // that cell may shrink so the search field keeps its room. The More overflow follows that cell.
-    const cell = parentOf(tree, selects[0]);
-    assert.equal(parentOf(tree, selects[1]), cell);
-    assert.equal(cell.kind, "row");
-    assert.equal(cell.props.shrink, true);
-    assert.equal(cell.props.minW, 0);
-    const toolbar = parentOf(tree, cell);
-    assert.equal(toolbar.kind, "row");
-    assert.equal(toolbar.children.length, 4);
-    assert.equal(toolbar.children[2], cell);
-    assert.equal(toolbar.children[3], byKey(tree, "session-history-overflow"));
+    // Status, Last updated and More are direct peers of one wrapping filter row: a shared flex
+    // base, no nested shrinking cell that can spill a select under its neighbour. The More
+    // overflow stays last, after the two filters.
+    const filterRow = parentOf(tree, selects[0]);
+    assert.equal(parentOf(tree, selects[1]), filterRow);
+    assert.equal(parentOf(tree, selects[2]), filterRow);
+    assert.equal(filterRow.kind, "row");
+    assert.equal(filterRow.props.wrap, true);
+    assert.equal(filterRow.props.gap, 8);
+    assert.equal(filterRow.props.align, "center");
+    assert.equal(filterRow.children.length, 3);
+    assert.equal(filterRow.children[2], byKey(tree, "session-history-overflow"));
+
+    // Search sessions and the project picker share the first row; its search field shrinks only
+    // to its own 180 point minimum, with the project column keeping a 120 point minimum.
+    const search = byKey(tree, "session-history-search");
+    const trigger = byKey(tree, "session-history-project-trigger");
+    const column = parentOf(tree, trigger);
+    const searchRow = parentOf(tree, search);
+    assert.equal(parentOf(tree, column), searchRow);
+    assert.equal(searchRow.kind, "row");
+    assert.equal(searchRow.props.wrap, true);
+    assert.equal(searchRow.props.gap, 8);
+    assert.equal(searchRow.props.align, "center");
+    assert.equal(searchRow.children.length, 2);
+    assert.equal(searchRow.children[0], search);
+    assert.equal(searchRow.children[1], column);
+    assert.equal(search.props.w, 200);
+    assert.equal(search.props.grow, 1);
+    assert.equal(search.props.shrink, true);
+    assert.equal(search.props.minW, 180);
+    const head = parentOf(tree, searchRow);
+    assert.equal(head.kind, "col");
+    assert.equal(head.props.gap, 8);
+    assert.equal(head.children[0], searchRow);
+    assert.equal(head.children[1], filterRow);
+});
+
+// A focused flex layout check over the rendered toolbar nodes: the host's large dialog is 680pt
+// wide (648 inside ROOT.px 16), and Rune's flex model keeps the default shrink at 0, so the
+// widths below come from each node's own explicit flex base, grow, shrink, minW, gap and wrap.
+// This is a layout proof from the rendered tree, not a Rune pixel capture; no pixel renderer is
+// available in this Node-only suite.
+function toolbarLayout(tree, width) {
+    const EPS = 0.01;
+    const isNum = function (v) { return typeof v === "number" && Number.isFinite(v); };
+    function heightOf(node) {
+        if (isNum(node.props.h)) {
+            return node.props.h;
+        }
+        if (node.kind === "field") {
+            return 28; // rune_kit TextInput default field height (host field passes no h)
+        }
+        if (node.kind === "select") {
+            return 24; // rune_kit Select Inline default; the toolbar states h: 28 explicitly
+        }
+        if (node.kind === "col" || node.kind === "row") {
+            return node.children.reduce(function (m, c) { return Math.max(m, heightOf(c)); }, 0);
+        }
+        throw new Error("layout proof: no height for " + node.kind);
+    }
+    function baseWidth(node) {
+        if (!isNum(node.props.w)) {
+            throw new Error("layout proof: expected a numeric w on " + (node.props.key || node.kind));
+        }
+        return node.props.w;
+    }
+    function place(node, rect, out) {
+        if (node.kind === "field" || node.kind === "select") {
+            out.push({
+                key: node.props.key,
+                kind: node.kind,
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+                minW: isNum(node.props.minW) ? node.props.minW : 0,
+            });
+            return;
+        }
+        if (node.kind === "col") {
+            // The project picker cell holds one full-width trigger; its cell height is the trigger's.
+            assert.equal(node.children.length, 1);
+            const child = node.children[0];
+            assert.equal(child.props.w, "full");
+            const h = heightOf(child);
+            assert.ok(Math.abs(h - rect.h) <= EPS);
+            out.push({
+                key: child.props.key,
+                kind: child.kind,
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: h,
+                minW: isNum(node.props.minW) ? node.props.minW : 0,
+            });
+            return;
+        }
+        throw new Error("layout proof: unexpected toolbar child " + node.kind);
+    }
+    function layoutRow(row, rowWidth, yStart) {
+        const gap = isNum(row.props.gap) ? row.props.gap : 0;
+        const wrap = row.props.wrap === true;
+        const items = row.children.map(function (child) {
+            const base = baseWidth(child);
+            const min = isNum(child.props.minW) ? child.props.minW : 0;
+            const max = isNum(child.props.maxW) ? child.props.maxW : Infinity;
+            return {
+                node: child,
+                base: base,
+                min: min,
+                max: max,
+                grow: isNum(child.props.grow) ? child.props.grow : 0,
+                shrink: child.props.shrink === true ? 1 : 0,
+                h: heightOf(child),
+            };
+        });
+        // CSS/Taffy line collection uses each item's hypothetical (clamped base) main size.
+        const lines = [];
+        let line = [];
+        let used = 0;
+        for (const item of items) {
+            const hypo = Math.min(Math.max(item.base, item.min), item.max);
+            const need = (line.length ? gap : 0) + hypo;
+            if (wrap && line.length > 0 && used + need > rowWidth + EPS) {
+                lines.push(line);
+                line = [];
+                used = 0;
+            }
+            used += (line.length ? gap : 0) + hypo;
+            line.push(item);
+        }
+        if (line.length > 0) {
+            lines.push(line);
+        }
+        const boxes = [];
+        let y = 0;
+        for (const current of lines) {
+            const avail = rowWidth - gap * (current.length - 1);
+            const bases = current.map(function (item) { return Math.min(Math.max(item.base, item.min), item.max); });
+            const sizes = bases.slice();
+            const sum = bases.reduce(function (a, b) { return a + b; }, 0);
+            if (sum < avail - 1e-9) {
+                const growTotal = current.reduce(function (s, item) { return s + item.grow; }, 0);
+                if (growTotal > 0) {
+                    const free = avail - sum;
+                    current.forEach(function (item, i) {
+                        sizes[i] = Math.min(sizes[i] + free * item.grow / growTotal, item.max);
+                    });
+                }
+            } else if (sum > avail + 1e-9) {
+                let remain = sum - avail;
+                let weights = current.map(function (item, i) { return sizes[i] > item.min ? item.shrink * bases[i] : 0; });
+                let guard = 0;
+                while (remain > 1e-9 && guard++ < 20) {
+                    const total = weights.reduce(function (a, b) { return a + b; }, 0);
+                    if (total <= 0) {
+                        break;
+                    }
+                    let cutTotal = 0;
+                    current.forEach(function (item, i) {
+                        if (weights[i] <= 0) {
+                            return;
+                        }
+                        const share = remain * weights[i] / total;
+                        const room = Math.max(0, sizes[i] - item.min);
+                        const cut = Math.min(share, room);
+                        sizes[i] -= cut;
+                        cutTotal += cut;
+                    });
+                    if (cutTotal <= 1e-9) {
+                        break;
+                    }
+                    remain -= cutTotal;
+                    weights = current.map(function (item, i) {
+                        return sizes[i] > item.min + 1e-9 ? item.shrink * bases[i] : 0;
+                    });
+                }
+            }
+            let x = 0;
+            let lineH = 0;
+            current.forEach(function (item, i) {
+                const rect = { x: x, y: yStart + y, w: sizes[i], h: item.h };
+                place(item.node, rect, boxes);
+                x += sizes[i] + gap;
+                lineH = Math.max(lineH, item.h);
+            });
+            y += lineH + gap;
+        }
+        return { boxes: boxes, height: y - gap };
+    }
+    const searchRow = parentOf(tree, byKey(tree, "session-history-search"));
+    const filterRow = parentOf(tree, byKey(tree, "session-history-status"));
+    const head = parentOf(tree, searchRow);
+    assert.equal(searchRow.kind, "row");
+    assert.equal(filterRow.kind, "row");
+    assert.equal(head.kind, "col");
+    assert.equal(parentOf(tree, filterRow), head);
+    assert.equal(searchRow.props.wrap, true);
+    assert.equal(filterRow.props.wrap, true);
+    const gap = isNum(head.props.gap) ? head.props.gap : 0;
+    const first = layoutRow(searchRow, width, 0);
+    const second = layoutRow(filterRow, width, first.height + gap);
+    return {
+        boxes: first.boxes.concat(second.boxes),
+        searchHeight: first.height,
+        filterHeight: second.height,
+        headGap: gap,
+    };
+}
+
+test("the toolbar lays out cleanly at the dialog width, narrower widths and long labels", function () {
+    const EPS = 0.01;
+    function overlaps(a, b) {
+        return a.x < b.x + b.w - EPS && a.x + a.w > b.x + EPS
+            && a.y < b.y + b.h - EPS && a.y + a.h > b.y + EPS;
+    }
+    function inside(rect, point) {
+        return point.x > rect.x && point.x < rect.x + rect.w
+            && point.y > rect.y && point.y < rect.y + rect.h;
+    }
+    const ORDER = [
+        "session-history-search",
+        "session-history-project-trigger",
+        "session-history-status",
+        "session-history-time",
+        "session-history-overflow",
+    ];
+    // Dialog content widths: 680pt large dialog at an 850px window (648 after ROOT.px 16),
+    // 480pt dialog in a narrower 512px window (448), and 368/240 content widths as it narrows.
+    const CASES = [
+        {
+            width: 648,
+            widths: { search: 440, trigger: 200, status: 210.67, time: 210.67, overflow: 210.67 },
+            ys: { search: 0, trigger: 0, status: 36, time: 36, overflow: 36 },
+        },
+        {
+            width: 448,
+            widths: { search: 240, trigger: 200, status: 144, time: 144, overflow: 144 },
+            ys: { search: 0, trigger: 0, status: 36, time: 36, overflow: 36 },
+        },
+        {
+            width: 336,
+            widths: { search: 336, trigger: 200, status: 164, time: 164, overflow: 336 },
+            ys: { search: 0, trigger: 36, status: 72, time: 72, overflow: 108 },
+        },
+        {
+            width: 240,
+            widths: { search: 240, trigger: 200, status: 240, time: 240, overflow: 240 },
+            ys: { search: 0, trigger: 36, status: 72, time: 108, overflow: 144 },
+        },
+    ];
+    const SHORT = { search: "search", trigger: "trigger", status: "status", time: "time", overflow: "overflow" };
+    const filterEditor = { Version: function () { return 0; } };
+
+    function checkTree(tree, label) {
+        const layouts = {};
+        for (const c of CASES) {
+            const layout = toolbarLayout(tree, c.width);
+            layouts[c.width] = layout;
+            assert.equal(layout.headGap, 8, label + " head gap");
+            assert.deepEqual(layout.boxes.map(function (b) { return b.key; }), ORDER, label + " order at " + c.width);
+            for (const box of layout.boxes) {
+                const short = SHORT[
+                    box.key === "session-history-search" ? "search"
+                        : box.key === "session-history-project-trigger" ? "trigger"
+                            : box.key === "session-history-status" ? "status"
+                                : box.key === "session-history-time" ? "time"
+                                    : "overflow"
+                ];
+                // Every control has the same 28 point height and fills the common row rhythm.
+                assert.ok(Math.abs(box.h - 28) <= EPS, label + " height " + box.key + " at " + c.width);
+                // No box leaves the dialog's content width or falls below its own minimum.
+                assert.ok(box.x >= -EPS, label + " left " + box.key + " at " + c.width);
+                assert.ok(box.x + box.w <= c.width + EPS, label + " right " + box.key + " at " + c.width);
+                assert.ok(box.w + EPS >= box.minW, label + " minW " + box.key + " at " + c.width);
+                assert.ok(box.w > 0, label + " positive width " + box.key + " at " + c.width);
+                // Concrete widths and row positions prove the intended responsive geometry.
+                assert.ok(Math.abs(box.w - c.widths[short]) <= EPS, label + " width " + short + " at " + c.width + " got " + box.w);
+                assert.ok(Math.abs(box.y - c.ys[short]) <= EPS, label + " y " + short + " at " + c.width + " got " + box.y);
+            }
+            // No two controls overlap, and every control's center hit point belongs to it alone.
+            for (let i = 0; i < layout.boxes.length; i++) {
+                const a = layout.boxes[i];
+                for (let j = i + 1; j < layout.boxes.length; j++) {
+                    const b = layout.boxes[j];
+                    assert.equal(overlaps(a, b), false, label + " overlap " + a.key + "/" + b.key + " at " + c.width);
+                }
+                const center = { x: a.x + a.w / 2, y: a.y + a.h / 2 };
+                const hit = layout.boxes.filter(function (b) { return inside(b, center); });
+                assert.deepEqual(hit.map(function (b) { return b.key; }), [a.key], label + " hit " + a.key + " at " + c.width);
+            }
+            // Consecutive controls keep at least the 8 point gap, horizontally or on the next line.
+            for (let i = 0; i + 1 < layout.boxes.length; i++) {
+                const a = layout.boxes[i];
+                const b = layout.boxes[i + 1];
+                let gap;
+                if (b.y >= a.y + a.h - EPS) {
+                    gap = b.y - (a.y + a.h);
+                } else if (b.x >= a.x + a.w - EPS) {
+                    gap = b.x - (a.x + a.w);
+                } else {
+                    gap = -1;
+                }
+                assert.ok(gap + EPS >= 8, label + " gap " + a.key + "->" + b.key + " at " + c.width + " got " + gap);
+            }
+        }
+        return layouts;
+    }
+
+    // Navigation wiring at both the full dialog and a wrapped narrow layout: each distinct hit
+    // target keeps its own action, and the search field keeps its editor and ArrowDown handoff.
+    const events = [];
+    const tree = viewModule.render(view(), envFor({
+        filter: filterEditor,
+        toggleProject: function () { events.push("project"); },
+        setStatus: function (v) { events.push("status:" + v); },
+        setTime: function (v) { events.push("time:" + v); },
+    }));
+    checkTree(tree, "english");
+    byKey(tree, "session-history-project-trigger").props.onPress();
+    byKey(tree, "session-history-status").props.onChange({ value: "archived" });
+    byKey(tree, "session-history-time").props.onChange({ value: "7" });
+    byKey(tree, "session-history-overflow").props.onChange({ value: "archived" });
+    assert.deepEqual(events, ["project", "status:archived", "time:7", "status:archived"]);
+    const search = byKey(tree, "session-history-search");
+    assert.equal(search.props.editor, filterEditor);
+    assert.deepEqual(search.props.keys, ["ArrowDown"]);
+
+    // Long localized labels and a long project name must not change any control's geometry or
+    // overlap a chevron: the trigger label truncates before its non-shrinking 16 point chevron.
+    const longProject = "A very long project name that must truncate cleanly before its own chevron and never widen the toolbar";
+    const longMap = {
+        "history.search": "Search sessions across every project and every archived session",
+        "history.filter.status": "Status filter with a much longer localized name",
+        "history.filter.time": "Last updated window with a much longer localized name",
+        "history.filter.allStatuses": "All statuses in a much longer localized label",
+        "history.status.active": "Not archived in a much longer localized label",
+        "history.status.archived": "Archived in a much longer localized label",
+        "history.filter.allTime": "All time across every loaded page and beyond",
+        "history.filter.days": "Last {{count}} days in a much longer localized label",
+        "history.filter.days.one": "Last day in a much longer localized label",
+        "history.more.label": "More history options with a much longer localized name",
+        "history.more.placeholder": "More actions…",
+        "history.more.archived": "Archived recovery option with a longer localized label",
+        "history.project.trigger": "Project: {{project}}",
+    };
+    const longI18n = {
+        T: function (key, args) {
+            let text = longMap[key] == null ? key : longMap[key];
+            if (args != null) {
+                text = text.replace(/\{\{(\w+)\}\}/g, function (_m, name) { return String(args[name]); });
+            }
+            return text;
+        },
+    };
+    const longTree = viewModule.render(view(), envFor({
+        I18n: longI18n,
+        project: "project:prj_long",
+        projects: [{ value: "project:prj_long", label: longProject }],
+        status: "active",
+        days: 365,
+        filter: filterEditor,
+    }));
+    const longLayouts = checkTree(longTree, "long labels");
+    const shortLayouts = {};
+    for (const c of CASES) {
+        shortLayouts[c.width] = toolbarLayout(tree, c.width);
+        for (let i = 0; i < shortLayouts[c.width].boxes.length; i++) {
+            const a = shortLayouts[c.width].boxes[i];
+            const b = longLayouts[c.width].boxes[i];
+            assert.ok(Math.abs(a.w - b.w) <= EPS && Math.abs(a.h - b.h) <= EPS
+                && Math.abs(a.x - b.x) <= EPS && Math.abs(a.y - b.y) <= EPS,
+            "long labels must not move " + a.key + " at " + c.width);
+        }
+    }
+    const trigger = byKey(longTree, "session-history-project-trigger");
+    assert.ok(trigger.props.label.indexOf(longProject) !== -1);
+    const triggerText = trigger.children.find(function (n) { return n.kind === "text"; });
+    const triggerIcon = trigger.children.find(function (n) { return n.kind === "icon"; });
+    assert.equal(triggerText.props.text, longProject);
+    assert.equal(triggerText.props.truncate, true);
+    assert.equal(triggerText.props.shrink, true);
+    assert.equal(triggerText.props.minW, 0);
+    assert.equal(triggerText.props.noWrap, true);
+    assert.equal(triggerIcon.props.size, 16);
+    assert.equal(triggerIcon.props.shrink, false);
+    const textRoom = 200 - trigger.props.pl - trigger.props.pr - trigger.props.gap - triggerIcon.props.size;
+    assert.ok(textRoom >= 160, "the trigger keeps a full label line before its chevron");
+    assert.ok(longProject.length * 7 > textRoom, "the long project name is forced to truncate rather than overlap");
+    // The long filter labels stay inside their bounded selects instead of widening or overlapping.
+    assert.equal(byKey(longTree, "session-history-status").props.options[0].label, longMap["history.filter.allStatuses"]);
+    assert.equal(
+        byKey(longTree, "session-history-time").props.options.some(function (o) { return o.label === longMap["history.filter.allTime"]; }),
+        true
+    );
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -775,9 +1163,26 @@ test("the project trigger is a stable disclosure button in its own 200pt cell", 
     // Closed, it claims no keys: Escape stays the host's own dismissal.
     assert.equal(trigger.props.keys, undefined);
     assert.equal(trigger.props.onKey, undefined);
-    assertHorizontalFrame(trigger);
+    assertHorizontalFrame(trigger, false);
     const icon = trigger.children.find(function (n) { return n.kind === "icon"; });
     assert.equal(icon.props.name, "chevron-down");
+    // Same chevron size and muted ink as the host's 16 point Select chevron.
+    assert.equal(icon.props.size, 16);
+    assert.equal(icon.props.color, "icon-weak");
+    // The trigger matches the selects' 28 point height, 8/4 padding and 4 point gap, with the
+    // same transparent rest state and hover/press fills instead of a competing boxed surface.
+    assert.equal(trigger.props.pl, 8);
+    assert.equal(trigger.props.pr, 4);
+    assert.equal(trigger.props.gap, 4);
+    assert.equal(trigger.props.radius, 4);
+    assert.equal(trigger.props.fill, undefined);
+    assert.equal(trigger.props.border, undefined);
+    assert.equal(trigger.props.hover, "surface-hover");
+    assert.equal(trigger.props.press, "surface-press");
+    const triggerText = trigger.children.find(function (n) { return n.kind === "text"; });
+    assert.equal(triggerText.props.size, 13);
+    assert.equal(triggerText.props.weight, "medium");
+    assert.equal(triggerText.props.lineHeight, 16);
     trigger.props.onPress();
     assert.deepEqual(pressed, [1]);
 
@@ -887,7 +1292,7 @@ test("the selected option is marked visually and in its accessible label", funct
 
 // The host's frame stacks children in a column unless told otherwise, so every pressable picker
 // frame must say row explicitly: label and indicator share one line.
-function assertHorizontalFrame(node) {
+function assertHorizontalFrame(node, labelGrows) {
     assert.equal(node.props.direction, "row");
     assert.equal(node.props.align, "center");
     const label = node.children.find(function (n) { return n.kind === "text"; });
@@ -895,7 +1300,13 @@ function assertHorizontalFrame(node) {
     assert.equal(label.props.textAlign, "start");
     assert.equal(label.props.noWrap, true);
     assert.equal(label.props.truncate, true);
-    assert.equal(label.props.grow, 1);
+    if (labelGrows) {
+        assert.equal(label.props.grow, 1);
+    } else {
+        // The trigger matches the native select's inline geometry: the chevron follows the label
+        // with a fixed gap instead of being pinned to the far edge like the old boxed trigger.
+        assert.equal(label.props.grow, undefined);
+    }
     assert.equal(label.props.shrink, true);
     assert.equal(label.props.minW, 0);
     const icon = node.children.find(function (n) { return n.kind === "icon"; });
@@ -909,12 +1320,12 @@ test("the project trigger and each option are horizontal rows with a non-shrinki
     const trigger = byKey(tree, "session-history-project-trigger");
     assert.equal(trigger.props.role, "button");
     assert.equal(trigger.props.h, 28);
-    assertHorizontalFrame(trigger);
+    assertHorizontalFrame(trigger, false);
 
     const open = viewModule.renderProject(view(), projectEnv({ project: "project:prj_a", projects: projects }));
     const option = byKey(open, "session-history-project-project:prj_a");
     assert.equal(option.props.role, "button");
-    assertHorizontalFrame(option);
+    assertHorizontalFrame(option, true);
 });
 
 test("the popover root is the nominal width on an opaque floating surface with one capped scroller", function () {
@@ -944,17 +1355,26 @@ test("the popover root is the nominal width on an opaque floating surface with o
     assert.equal(list.props.minH, 0);
     assert.equal(list.props.maxH >= 105 && list.props.maxH <= 116, true);
 
-    // The dialog keeps one row of header cells: search, the project trigger, the filters cell
-    // (Status beside Last updated), then the More overflow. The popover content is not in it.
+    // The dialog keeps two header rows: Search sessions beside the project trigger, then the
+    // Status, Last updated and More filters. The popover content is not in either row.
     const dialog = viewModule.render(view(), envFor({ projects: projects }));
     const trigger = byKey(dialog, "session-history-project-trigger");
     const column = parentOf(dialog, trigger);
     assert.equal(column.props.w, tree.props.w);
     assert.equal(column.children.length, 1);
-    const toolbar = parentOf(dialog, column);
-    assert.equal(toolbar.kind, "row");
-    assert.equal(toolbar.props.align, "start");
-    assert.equal(toolbar.children.length, 4);
+    const searchRow = parentOf(dialog, column);
+    assert.equal(searchRow.kind, "row");
+    assert.equal(searchRow.props.align, "center");
+    assert.equal(searchRow.props.wrap, true);
+    assert.equal(searchRow.children.length, 2);
+    assert.equal(searchRow.children[0], byKey(dialog, "session-history-search"));
+    assert.equal(searchRow.children[1], column);
+    const filterRow = parentOf(dialog, byKey(dialog, "session-history-status"));
+    assert.equal(filterRow.kind, "row");
+    assert.equal(filterRow.props.align, "center");
+    assert.equal(filterRow.props.wrap, true);
+    assert.equal(filterRow.children.length, 3);
+    assert.equal(parentOf(dialog, filterRow), parentOf(dialog, searchRow));
     assert.deepEqual(
         all(dialog).filter(function (n) { return n.kind === "select"; }).map(function (n) { return n.props.key; }),
         ["session-history-status", "session-history-time", "session-history-overflow"],
@@ -1314,8 +1734,9 @@ test("the project popover content is a separate registered surface, never in the
     assert.equal(projectList(closed), undefined);
     assert.equal(byKey(closed, "session-history-project-all"), undefined);
     assert.equal(projectRowKeys(closed).length, 0);
-    const toolbar = parentOf(closed, parentOf(closed, byKey(closed, "session-history-project-trigger")));
-    assert.equal(toolbar.children.length, 4);
+    const searchRow = parentOf(closed, parentOf(closed, byKey(closed, "session-history-project-trigger")));
+    assert.equal(searchRow.children.length, 2);
+    assert.equal(parentOf(closed, byKey(closed, "session-history-status")).children.length, 3);
 
     // The popover's own render carries the picker; the History list and footer stay in the dialog.
     const popover = made.popoverSpec.render(view());

@@ -18,11 +18,21 @@ const history = require("@self/history");
 const ROW_H = 56;
 const ROOT = Object.freeze({ w: "full", h: "full", direction: "col", px: 16, py: 12 });
 const HEAD = Object.freeze({ w: "full", direction: "col", gap: 8, pb: 10 });
-const CONTROLS = Object.freeze({ w: "full", gap: 8, align: "start" });
-// Status and Last updated share one toolbar cell, side by side, so Status sits next to All time.
-// The pair can shrink as a unit, which keeps the search field and project picker their room on a
-// narrow dialog. The selects inside keep only the props this repo already passes them (`w`).
-const FILTERS = Object.freeze({ gap: 8, align: "center", shrink: true, minW: 0 });
+// Two explicit toolbar rows: Search sessions beside the project picker, then the three native
+// filters. The host's large dialog is 680 points wide (648 inside the 16 point padding), so all
+// five controls cannot share one row: one row forced the filter cell to shrink below its selects,
+// which then drew their hover areas under More and squeezed Search sessions. Each row wraps its
+// own children when even the two-row minimum cannot fit, so no control ever overlaps another.
+const TOOLBAR_ROW = Object.freeze({ w: "full", gap: 8, align: "center", wrap: true });
+const FIELD_WIDTH = 200;
+const FIELD_MIN_W = 180;
+const SELECT_WIDTH = 120;
+const SELECT_MIN_W = 112;
+const CONTROL_H = 28;
+// The filter controls keep equal width and height on every row, with a shared minimum: the
+// native selects grow to fill the row, shrink together when it narrows, and wrap as whole
+// controls below their combined flex base instead of squeezing into each other's hover area.
+const FILTER_SELECT = Object.freeze({ w: SELECT_WIDTH, h: CONTROL_H, grow: 1, shrink: true, minW: SELECT_MIN_W });
 const LIST = Object.freeze({ key: "session-history-list", w: "full", grow: 1, minH: 0, direction: "col", role: "list", scrollY: true });
 const ROW = Object.freeze({ w: "full", direction: "col", px: 12, py: 7, gap: 2, radius: 6, role: "button", hoverTransition: "instant", hoverGroup: true });
 // A row's own Archive or Unarchive button sits beside the row, never inside it: a nested control's
@@ -69,8 +79,13 @@ const MESSAGE = Object.freeze({ size: 13, lineHeight: 18, color: "text-faint", w
 // the root states it itself.
 const PROJECT_WIDTH = 200;
 const PROJECT_COL = Object.freeze({ w: PROJECT_WIDTH, shrink: true, minW: 120 });
-const PROJECT_TRIGGER = Object.freeze({ w: "full", h: 28, px: 8, gap: 6, align: "center", direction: "row", radius: 4, fill: "surface-1", border: "border-weak", role: "button", menuTrigger: true, hoverGroup: true, hover: "surface-hover", press: "surface-press", hoverTransition: "instant" });
-const PROJECT_TEXT = Object.freeze({ size: 12, lineHeight: 16, color: "text-base", textAlign: "start", noWrap: true, truncate: true, grow: 1, shrink: true, minW: 0 });
+// The trigger matches the host's inline Select geometry: 28 points tall (the toolbar height),
+// 8/4 padding, a 4 point gap and a 16 point muted chevron after the label, with the same
+// transparent rest state and hover/press fills. Its label is 13/16 medium like a select's value
+// and truncates before the chevron, so all four dropdowns share label and chevron rhythm without
+// owning overlapping hit or hover areas.
+const PROJECT_TRIGGER = Object.freeze({ w: "full", h: CONTROL_H, pl: 8, pr: 4, gap: 4, align: "center", direction: "row", radius: 4, role: "button", menuTrigger: true, hoverGroup: true, hover: "surface-hover", press: "surface-press", hoverTransition: "instant" });
+const PROJECT_TEXT = Object.freeze({ size: 13, weight: "medium", lineHeight: 16, color: "text-base", textAlign: "start", noWrap: true, truncate: true, shrink: true, minW: 0 });
 // The popover's content: a real themed surface at the shared nominal width, drawn by the host
 // layer. The options scroller below stays capped and shrinkable.
 const PROJECT_POPOVER = Object.freeze({ w: PROJECT_WIDTH, gap: 6, pad: 8, radius: 8, fill: "surface-1", shadow: "floating", shrink: true, minH: 0 });
@@ -82,8 +97,7 @@ const PROJECT_NOTE = Object.freeze({ size: 12, lineHeight: 16, color: "text-fain
 // The header's More overflow: a native select with an ellipsis placeholder and one explicit
 // Archived recovery option. It is not a primary tab: the default list and the Status filter stay
 // as they are, and picking Archived recovery narrows the same list without offering a separate
-// tab strip.
-const OVERFLOW_WIDTH = 96;
+// tab strip. It shares FILTER_SELECT so it sits on the same equal-width filter row.
 
 // "just now", then minutes, hours and days, from a row's timestamp. Whole days is the floor.
 function age(I18n, ms) {
@@ -132,7 +146,7 @@ function projectTrigger(v, env) {
         }),
     }), [
         ui.text(label, PROJECT_TEXT),
-        ui.icon("chevron-down", { size: 12, color: "icon-weak", shrink: false }),
+        ui.icon("chevron-down", { size: 16, color: "icon-weak", shrink: false }),
     ]);
 }
 
@@ -213,7 +227,7 @@ function projectFilter(v, env) {
 // available again on every draw and keyboard focus returns to it on dismissal by the host.
 function overflowSelect(v, env) {
     const I18n = env.I18n;
-    return ui.select({
+    return ui.select(Object.assign({}, FILTER_SELECT, {
         key: "session-history-overflow",
         label: I18n.T("history.more.label"),
         placeholder: I18n.T("history.more.placeholder"),
@@ -222,14 +236,13 @@ function overflowSelect(v, env) {
             value: "archived",
             label: I18n.T("history.more.archived"),
         }],
-        w: OVERFLOW_WIDTH,
         onChange: v.Handler(function (event) {
             const value = event && event.value;
             if (value === "archived") {
                 env.setStatus("archived");
             }
         }),
-    });
+    }));
 }
 
 // The one time-span wording, shared by the picker and the footer: all time, the catalog's own
@@ -455,46 +468,41 @@ function middle(v, env) {
 
 function render(v, env) {
     const I18n = env.I18n;
-    const controls = [
-        ui.field({
-            key: "session-history-search",
-            editor: env.filter,
-            // The editor hands over only the keys a field requests; ArrowDown then reaches the list
-            // (the entry's KeyPressed), as the Inbox filter field does.
-            keys: ["ArrowDown"],
-            placeholder: I18n.T("history.search"),
-            label: I18n.T("history.search"),
-            variant: "default",
-            icon: "search",
-            clearable: env.query !== "",
-            grow: 1,
-            shrink: true,
-            minW: 120,
-        }),
-        projectFilter(v, env),
-        ui.row(FILTERS, [
-            ui.select({
-                key: "session-history-status",
-                label: I18n.T("history.filter.status"),
-                value: appliedStatus(env),
-                options: statusOptions(env),
-                // The same height and radius as Last updated: two narrow native menus in one cell.
-                w: 130,
-                onChange: v.Handler(function (event) {
-                    env.setStatus(event && event.value);
-                }),
+    const search = ui.field({
+        key: "session-history-search",
+        editor: env.filter,
+        // The editor hands over only the keys a field requests; ArrowDown then reaches the list
+        // (the entry's KeyPressed), as the Inbox filter field does.
+        keys: ["ArrowDown"],
+        placeholder: I18n.T("history.search"),
+        label: I18n.T("history.search"),
+        variant: "default",
+        icon: "search",
+        clearable: env.query !== "",
+        w: FIELD_WIDTH,
+        grow: 1,
+        shrink: true,
+        minW: FIELD_MIN_W,
+    });
+    const filters = [
+        ui.select(Object.assign({}, FILTER_SELECT, {
+            key: "session-history-status",
+            label: I18n.T("history.filter.status"),
+            value: appliedStatus(env),
+            options: statusOptions(env),
+            onChange: v.Handler(function (event) {
+                env.setStatus(event && event.value);
             }),
-            ui.select({
-                key: "session-history-time",
-                label: I18n.T("history.filter.time"),
-                value: String(env.days),
-                options: timeOptions(env),
-                w: 140,
-                onChange: v.Handler(function (event) {
-                    env.setTime(event && event.value);
-                }),
+        })),
+        ui.select(Object.assign({}, FILTER_SELECT, {
+            key: "session-history-time",
+            label: I18n.T("history.filter.time"),
+            value: String(env.days),
+            options: timeOptions(env),
+            onChange: v.Handler(function (event) {
+                env.setTime(event && event.value);
             }),
-        ]),
+        })),
         overflowSelect(v, env),
     ];
 
@@ -554,7 +562,12 @@ function render(v, env) {
         foot.push(ui.row(FOOT_ACTIONS, actions));
     }
 
-    const head = [ui.row(CONTROLS, controls)];
+    // Search and the project picker share the first row; Status, Last updated and More share the
+    // second. Both rows wrap whole controls only when their combined flex base exceeds the dialog.
+    const head = [
+        ui.row(TOOLBAR_ROW, [search, projectFilter(v, env)]),
+        ui.row(TOOLBAR_ROW, filters),
+    ];
     // Said once, plainly: the list covers every project and both archive states.
     head.push(ui.text(I18n.T("history.scope"), HELP));
     const notes = [];
