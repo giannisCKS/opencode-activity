@@ -438,6 +438,7 @@ function boot(options) {
     };
     const ctx = {
         id: "inbox-pill",
+        contract: o.contract === undefined ? "1.23" : o.contract,
         GetService: function (name) { return services[name]; },
         CreateSignal: signal,
         CreateEditor: function () {
@@ -515,6 +516,7 @@ function texts(tree) {
 
 const HEADER_KEY = "inbox-pill-header-trigger";
 const SIDEBAR_KEY = "inbox-pill-sidebar-trigger";
+const TITLEBAR_KEY = "inbox-pill-titlebar-trigger";
 
 function renderSlot(h, id, props) {
     const spec = h.slots.find(function (s) { return s.id === id; });
@@ -561,8 +563,8 @@ async function booted(options) {
 // ---------------------------------------------------------------------------------------------
 // The button itself
 
-test("both placements draw one fixed 32 by 28 inbox button, with the glyph and count in separate slots", async function () {
-    const h = await booted({ sessions: sessionsFor(3, 2), position: "header" });
+test("both legacy header placements draw one fixed 32 by 28 inbox button, with the glyph and count in separate slots", async function () {
+    const h = await booted({ sessions: sessionsFor(3, 2), position: "header", contract: "1.21" });
 
     const header = renderSlot(h, "header-trigger", { sessionId: "ses_a", compact: false });
     const head = button(header, HEADER_KEY);
@@ -619,7 +621,7 @@ test("both placements draw one fixed 32 by 28 inbox button, with the glyph and c
 });
 
 test("the count is a bounded tag beside the glyph in both headers, capped at 9+, exact count in the label", async function () {
-    const h = await booted({ sessions: sessionsFor(1, 0), position: "header" });
+    const h = await booted({ sessions: sessionsFor(1, 0), position: "header", contract: "1.21" });
 
     let tree = renderSlot(h, "header-trigger", { sessionId: "ses_a", compact: false });
     let tag = badge(tree, HEADER_KEY);
@@ -775,7 +777,7 @@ test("the open state is read from the host popover every render, outside the mem
 });
 
 test("the open state also draws the glyph in accent ink, which no hover or press wash can override", async function () {
-    const h = await booted({ sessions: sessionsFor(2, 0), position: "header" });
+    const h = await booted({ sessions: sessionsFor(2, 0), position: "header", contract: "1.21" });
 
     // Closed: the default icon ink.
     let tree = renderSlot(h, "header-trigger", { sessionId: "ses_a" });
@@ -823,7 +825,7 @@ test("the open state also draws the glyph in accent ink, which no hover or press
 // Press and dismissal
 
 test("a press toggles the host popover, the drawn state follows it, and rapid presses are not debounced", async function () {
-    const h = await booted({ sessions: sessionsFor(2, 0), position: "header" });
+    const h = await booted({ sessions: sessionsFor(2, 0), position: "header", contract: "1.21" });
 
     let tree = renderSlot(h, "header-trigger", { sessionId: "ses_a" });
     button(tree, HEADER_KEY).props.onPress();
@@ -943,8 +945,8 @@ test("the window overlay anchor opens the shortcut when the chosen header has no
     assert.equal(h.rendered["header-trigger"], null);
 });
 
-test("the dismissal redraw follows the placement, and a hidden button leaves the shortcut working", async function () {
-    const h = await booted({ sessions: sessionsFor(1, 0), position: "sidebar" });
+test("the dismissal redraw follows the legacy sidebar placement, and a hidden button leaves the shortcut working", async function () {
+    const h = await booted({ sessions: sessionsFor(1, 0), position: "sidebar", contract: "1.21" });
 
     renderSlot(h, "sidebar-trigger", {});
     const command = h.commands.find(function (c) { return c.id === "toggle"; });
@@ -1006,7 +1008,7 @@ test("the dismissal redraw follows the placement, and a hidden button leaves the
 // trailing edge. A shortcut has no such proof and the contract exposes no navigation-sidebar
 // visibility query, so it always uses the always-drawn overlay anchor.
 test("a sidebar press anchors to the header slot edge, its top level with the button", async function () {
-    const h = await booted({ sessions: sessionsFor(2, 0), position: "sidebar" });
+    const h = await booted({ sessions: sessionsFor(2, 0), position: "sidebar", contract: "1.21" });
     const tree = renderSlot(h, "sidebar-trigger", {});
 
     button(tree, SIDEBAR_KEY).props.onPress();
@@ -1026,7 +1028,7 @@ test("a sidebar press anchors to the header slot edge, its top level with the bu
 });
 
 test("a sidebar shortcut always uses the always-drawn overlay anchor", async function () {
-    const h = await booted({ sessions: sessionsFor(2, 0), position: "sidebar" });
+    const h = await booted({ sessions: sessionsFor(2, 0), position: "sidebar", contract: "1.21" });
     // The button is drawn: a last-draw flag would say "anchor to it", but that flag can be stale
     // after a collapse, so the shortcut does not consult it.
     renderSlot(h, "sidebar-trigger", {});
@@ -1043,7 +1045,7 @@ test("a sidebar drawn then unmounted without a re-render still opens the shortcu
     // The case a last-render flag got wrong: the host unmounts the slot on collapse without
     // calling render again. Nothing in the plugin records that, so the shortcut must not depend
     // on a drawn flag; it names the always-drawn anchor, which stays mounted in the overlay.
-    const h = await booted({ sessions: sessionsFor(2, 0), position: "sidebar" });
+    const h = await booted({ sessions: sessionsFor(2, 0), position: "sidebar", contract: "1.21" });
     renderSlot(h, "sidebar-trigger", {});
 
     // The sidebar goes away with no render call: no collapse hook, no Refresh, no signal.
@@ -1074,7 +1076,7 @@ test("the sidebar's edge anchor sits on the button's trailing edge, not inside t
     // The row is exactly the button's 32 pt: a full-width row claimed the whole shared
     // sidebar-header group and pushed the next contribution under the app's own toggle. The
     // anchor is an empty 1 pt box pinned to that row's trailing edge, taking no layout room.
-    const h = await booted({ sessions: sessionsFor(1, 0), position: "sidebar" });
+    const h = await booted({ sessions: sessionsFor(1, 0), position: "sidebar", contract: "1.21" });
     const tree = renderSlot(h, "sidebar-trigger", {});
 
     const edge = byKey(tree, "inbox-pill-sidebar-edge");
@@ -1108,7 +1110,7 @@ test("the sidebar's edge anchor sits on the button's trailing edge, not inside t
 });
 
 test("moving the placement away keeps the shortcut safe and the press off the edge", async function () {
-    const h = await booted({ sessions: sessionsFor(2, 0), position: "sidebar" });
+    const h = await booted({ sessions: sessionsFor(2, 0), position: "sidebar", contract: "1.21" });
     renderSlot(h, "sidebar-trigger", {});
     const command = h.commands.find(function (c) { return c.id === "toggle"; });
 
@@ -1182,6 +1184,242 @@ test("the badge adds no focusable control and the button keeps the press target"
 });
 
 // ---------------------------------------------------------------------------------------------
+// The titlebar.end trigger (contract >= 1.22, the stored "sidebar" choice migrated)
+
+test("modern hosts register titlebar.end at order 11 with no sidebar slot, and older hosts keep the sidebar", async function () {
+    const h = await booted({ sessions: sessionsFor(0, 0), position: "sidebar" });
+    assert.equal(h.slots.some(function (s) { return s.id === "sidebar-trigger"; }), false, "no sidebar slot on modern hosts");
+    const spec = h.slots.find(function (s) { return s.id === "titlebar-trigger"; });
+    assert.ok(spec, "the titlebar.end slot is registered");
+    assert.equal(spec.at, "titlebar.end");
+    assert.equal(spec.order, 11, "after Task Graph's badge at order 10");
+
+    // Standalone: no session, server or directory props are required.
+    const tree = spec.render(h.view, {});
+    assert.ok(button(tree, TITLEBAR_KEY), "the titlebar trigger draws with no session");
+    assert.equal(texts(badge(tree, TITLEBAR_KEY))[0].props.text, "0");
+
+    // Other placements and the hidden setting leave the titlebar empty.
+    h.stores.buttonPosition.Set("header");
+    assert.equal(renderSlot(h, "titlebar-trigger", {}), null, "header placement draws no titlebar button");
+    h.stores.buttonPosition.Set("sidebar");
+    h.stores.buttonHidden.Set(true);
+    assert.equal(renderSlot(h, "titlebar-trigger", {}), null, "hidden draws no titlebar button");
+
+    // Older hosts without titlebar.end keep their old sidebar trigger.
+    const old = await booted({ sessions: sessionsFor(1, 0), position: "sidebar", contract: "1.21" });
+    assert.ok(old.slots.find(function (s) { return s.id === "sidebar-trigger"; }), "the old sidebar slot remains");
+    assert.equal(old.slots.some(function (s) { return s.id === "titlebar-trigger"; }), false, "no titlebar.end slot on an old host");
+    assert.equal(button(renderSlot(old, "sidebar-trigger", {}), SIDEBAR_KEY).props.w, 32);
+});
+
+test("the titlebar.end trigger is a compact fixed 28 pt icon with a legible spaced 0/1/9+ badge and exact label/help", async function () {
+    const h = await booted({ sessions: sessionsFor(0, 0), position: "sidebar" });
+
+    let tree = renderSlot(h, "titlebar-trigger", {});
+    let tb = button(tree, TITLEBAR_KEY);
+    assert.ok(tb, "the titlebar trigger is drawn");
+    assert.equal(tb.props.role, "button");
+    assert.equal(tb.props.w, 46);
+    assert.equal(tb.props.h, 28, "a compact 28 pt titlebar control");
+    assert.equal(tb.props.radius, 6);
+    assert.equal(tb.props.hover, "surface-hover");
+    assert.equal(tb.props.press, "surface-press");
+    assert.equal(tb.props.hoverTransition, "instant");
+    assert.equal(tb.children.length, 2, "the glyph and the count badge");
+
+    // The glyph and badge are separate out-of-flow boxes with clear space between them, so the
+    // badge never covers the glyph and a fixed box keeps the titlebar from moving.
+    const glyph = tb.children[0];
+    assert.equal(glyph.kind, "box");
+    assert.equal(glyph.props.w, 16);
+    assert.equal(glyph.props.h, 16);
+    assert.deepEqual(glyph.props.pin, { top: 6, left: 4 });
+    const glyphChild = glyph.children[0];
+    assert.equal(glyphChild.kind, "icon");
+    assert.equal(glyphChild.props.name, "inbox");
+    assert.equal(glyphChild.props.size, 16);
+    assert.equal(glyphChild.props.color, "icon-base");
+
+    let tag = badge(tree, TITLEBAR_KEY);
+    assert.ok(tag, "zero draws a badge too, so the control never changes shape");
+    assert.equal(tag.kind, "box");
+    assert.equal(tag.props.w, 18);
+    assert.equal(tag.props.h, 16);
+    assert.equal(tag.props.pin.right, 4);
+    assert.equal(tag.props.pin.top, 6);
+    assert.equal(tag.props.radius, 8);
+    assert.equal(tag.props.center, true);
+    assert.equal(tag.props.fill, "accent");
+    assert.equal(tag.props.enter, "none");
+    assert.equal(tag.props.exit, "none");
+    const gap = (tb.props.w - tag.props.pin.right - tag.props.w) - (glyph.props.pin.left + glyph.props.w);
+    assert.equal(gap, 4, "clear spacing between the glyph and the badge");
+    assert.ok(tag.props.pin.top >= 0 && tag.props.pin.top + tag.props.h <= 28);
+    let tagText = texts(tag)[0];
+    assert.equal(tagText.props.text, "0");
+    assert.equal(tagText.props.size, 11, "the badge count is legible");
+    assert.equal(tagText.props.weight, "medium");
+    assert.equal(tagText.props.lineHeight, 16);
+    assert.equal(tagText.props.color, "text-on-accent");
+    assert.equal(tagText.props.tabular, true);
+    assert.equal(tagText.props.noWrap, true);
+    assert.equal(tb.props.label, "Inbox: 0 to catch up, 0 working");
+    assert.equal(tb.props.help, "Inbox: 0 to catch up, 0 working  Ctrl+L");
+
+    // 1.
+    setSessions(h, 1, 0);
+    await tick();
+    await tick();
+    tree = renderSlot(h, "titlebar-trigger", {});
+    tb = button(tree, TITLEBAR_KEY);
+    tag = badge(tree, TITLEBAR_KEY);
+    assert.equal(texts(tag)[0].props.text, "1");
+    assert.equal(tb.props.w, 46);
+    assert.equal(tb.props.h, 28);
+    assert.deepEqual(tb.children[0].props.pin, { top: 6, left: 4 });
+    assert.deepEqual(tag.props.pin, { top: 6, right: 4 });
+    assert.equal(tb.props.label, "Inbox: 1 to catch up, 0 working");
+    assert.equal(tb.props.help, "Inbox: 1 to catch up, 0 working  Ctrl+L");
+
+    // Above the cap reads 9+ in the badge while the label and help keep the exact counts.
+    setSessions(h, 12, 2);
+    await tick();
+    await tick();
+    tree = renderSlot(h, "titlebar-trigger", {});
+    tb = button(tree, TITLEBAR_KEY);
+    tag = badge(tree, TITLEBAR_KEY);
+    tagText = texts(tag)[0];
+    assert.equal(tagText.props.text, "9+");
+    assert.equal(tag.props.w, 18, "the widest badge text still fits without clipping");
+    assert.equal(tag.props.h, 16);
+    assert.equal(tb.props.w, 46, "the control keeps its fixed width");
+    assert.equal(tb.props.h, 28);
+    assert.equal(tb.props.label, "Inbox: 12 to catch up, 2 working");
+    assert.equal(tb.props.help, "Inbox: 12 to catch up, 2 working  Ctrl+L");
+
+    // Open reads the host state outside the memo and shows the selected/accent state; the badge is
+    // no second button and adds no Tab stop.
+    const focusables = all(tb).filter(function (n) { return n !== tb && n.props && n.props.focusable === true; });
+    assert.equal(focusables.length, 0);
+    for (const n of all(tag)) {
+        assert.equal(n.props && n.props.onPress, undefined);
+        assert.notEqual(n.props && n.props.role, "button");
+    }
+    h.popover.open = false;
+    tree = renderSlot(h, "titlebar-trigger", {});
+    assert.equal(button(tree, TITLEBAR_KEY).props.selected, false);
+    assert.equal(glyphIcon(tree, TITLEBAR_KEY).props.color, "icon-base");
+    h.popover.open = true;
+    tree = renderSlot(h, "titlebar-trigger", {});
+    assert.equal(button(tree, TITLEBAR_KEY).props.selected, true);
+    assert.equal(glyphIcon(tree, TITLEBAR_KEY).props.color, "accent");
+});
+
+test("a titlebar.end press opens below its trigger aligned to the end, and the shortcut stays safe", async function () {
+    const h = await booted({ sessions: sessionsFor(2, 0), position: "sidebar" });
+
+    let tree = renderSlot(h, "titlebar-trigger", {});
+    button(tree, TITLEBAR_KEY).props.onPress();
+    assert.equal(h.popover.toggles.length, 1);
+    const spec = h.popover.toggles[0];
+    assert.equal(spec.id, "inbox");
+    assert.equal(spec.anchorKey, TITLEBAR_KEY, "the titlebar button anchors its own popover");
+    assert.equal(spec.triggerKey, TITLEBAR_KEY);
+    assert.equal(spec.side, "bottom");
+    assert.equal(spec.align, "end");
+    assert.equal(spec.gap, 6);
+    assert.equal(h.popover.open, true);
+    tree = renderSlot(h, "titlebar-trigger", {});
+    assert.equal(button(tree, TITLEBAR_KEY).props.selected, true);
+    h.popover.Close();
+
+    // A shortcut uses the always-drawn overlay anchor, right-aligned like the titlebar control.
+    h.commands.find(function (c) { return c.id === "toggle"; }).run();
+    await tick();
+    const shortcut = h.popover.toggles[h.popover.toggles.length - 1];
+    assert.equal(shortcut.anchorKey, "inbox-pill-shortcut-anchor");
+    assert.equal(shortcut.triggerKey, undefined);
+    assert.equal(shortcut.side, "bottom");
+    assert.equal(shortcut.align, "end");
+    const overlay = renderSlot(h, "trigger");
+    assert.ok(all(overlay).find(function (n) { return n.props && n.props.key === "inbox-pill-shortcut-anchor"; }));
+    const pinned = all(overlay).find(function (n) { return n.props && n.props.pin && n.props.pin.right === 16; });
+    assert.ok(pinned, "the titlebar shortcut anchor sits at the right of the window");
+    assert.equal(pinned.props.pin.left, undefined);
+    h.popover.Close();
+
+    // Hidden or moved away: the shortcut still works, and no titlebar button is drawn.
+    h.stores.buttonHidden.Set(true);
+    await tick();
+    await tick();
+    assert.equal(renderSlot(h, "titlebar-trigger", {}), null);
+    h.commands.find(function (c) { return c.id === "toggle"; }).run();
+    await tick();
+    const hidden = h.popover.toggles[h.popover.toggles.length - 1];
+    assert.equal(hidden.anchorKey, "inbox-pill-shortcut-anchor");
+    assert.equal(hidden.align, "end");
+    h.popover.Close();
+
+    h.stores.buttonHidden.Set(false);
+    h.stores.buttonPosition.Set("header");
+    await tick();
+    await tick();
+    assert.equal(renderSlot(h, "titlebar-trigger", {}), null, "header placement draws no titlebar control");
+    const header = renderSlot(h, "header-trigger", { sessionId: "ses_a" });
+    button(header, HEADER_KEY).props.onPress();
+    const headSpec = h.popover.toggles[h.popover.toggles.length - 1];
+    assert.equal(headSpec.anchorKey, HEADER_KEY);
+    assert.equal(headSpec.align, "end");
+    assert.equal(headSpec.side, "bottom");
+});
+
+test("a titlebar.end opening dismissed by the host redraws the titlebar slot, not the legacy sidebar", async function () {
+    const h = await booted({ sessions: sessionsFor(1, 0), position: "sidebar" });
+    renderSlot(h, "titlebar-trigger", {});
+    h.commands.find(function (c) { return c.id === "toggle"; }).run();
+    await tick();
+    assert.equal(h.popover.open, true);
+    const toggles = h.popover.toggles.length;
+    const closes = h.popover.closes;
+    h.popover.hostDismiss("escape");
+    assert.equal(h.popover.toggles.length, toggles);
+    assert.equal(h.popover.closes, closes);
+    h.task.releaseWait();
+    await tick();
+    await tick();
+    const redraws = h.calls.filter(function (c) { return c.kind === "refresh" && c.what === "slot"; });
+    assert.deepEqual(redraws.map(function (c) { return c.id; }), ["titlebar-trigger"]);
+    assert.equal(button(h.rendered["titlebar-trigger"], TITLEBAR_KEY).props.selected, false);
+});
+
+test("the Button position setting preserves the stored sidebar key, header, rune and hidden settings", async function () {
+    const h = await booted({ sessions: sessionsFor(0, 0), position: "header" });
+    const setting = h.settings.find(function (s) { return s.id === "button-position"; });
+    assert.ok(setting);
+    let tree = setting.render(h.view);
+    let select = all(tree).find(function (n) { return n.kind === "select"; });
+    assert.ok(select);
+    assert.equal(select.props.label, "setting.position.title");
+    assert.deepEqual(select.props.options.map(function (o) { return o.value; }), ["header", "sidebar", "rune"]);
+    assert.equal(select.props.options[0].label, "setting.position.header");
+    assert.equal(select.props.options[1].label, "setting.position.titlebar", "the migrated sidebar value names titlebar.end");
+    assert.equal(select.props.options[2].label, "setting.position.rune");
+    select.props.onChange({ value: "sidebar" });
+    assert.equal(h.stores.buttonPosition.Get(), "sidebar");
+    select.props.onChange({ value: "not-a-choice" });
+    assert.equal(h.stores.buttonPosition.Get(), "sidebar");
+    assert.ok(h.commands.find(function (c) { return c.id === "button"; }), "the hide/show command stays");
+    assert.ok(h.commands.find(function (c) { return c.id === "toggle"; }), "the shortcut command stays");
+
+    const old = await booted({ sessions: sessionsFor(0, 0), position: "sidebar", contract: "1.21" });
+    const oldSetting = old.settings.find(function (s) { return s.id === "button-position"; });
+    const oldSelect = all(oldSetting.render(old.view)).find(function (n) { return n.kind === "select"; });
+    assert.equal(oldSelect.props.options[1].label, "setting.position.sidebar", "older hosts keep the Sidebar header label");
+    assert.equal(oldSelect.props.value, "sidebar");
+});
+
+// ---------------------------------------------------------------------------------------------
 // Rune's own titlebar item
 
 test("Rune's native titlebar item is untouched and claims no open state", async function () {
@@ -1248,7 +1486,7 @@ function assertSidebarLoneGlyph(tree) {
 }
 
 test("at zero the sidebar glyph is centred in its fixed button, open or closed", async function () {
-    const h = await booted({ sessions: sessionsFor(0, 0), position: "sidebar" });
+    const h = await booted({ sessions: sessionsFor(0, 0), position: "sidebar", contract: "1.21" });
 
     // Closed, empty: the plain button. The glyph is centred, not pinned 1 pt from the left.
     h.popover.open = false;
@@ -1273,7 +1511,7 @@ test("at zero the sidebar glyph is centred in its fixed button, open or closed",
 test("the sidebar keeps the count's left inset whenever a count is drawn, so the pair still fits", async function () {
     // The centred pin is only for the empty state: a count keeps the abutment the badge was built
     // for, in both open states.
-    const h = await booted({ sessions: sessionsFor(3, 2), position: "sidebar" });
+    const h = await booted({ sessions: sessionsFor(3, 2), position: "sidebar", contract: "1.21" });
     for (const open of [false, true]) {
         h.popover.open = open;
         const tree = renderSlot(h, "sidebar-trigger", {});

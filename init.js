@@ -21,10 +21,14 @@ const ITEM = "inbox";
 const POPOVER = "inbox";
 // The invisible box a shortcut opens from when no visible button can be its anchor.
 const SHORTCUT_ANCHOR = "inbox-pill-shortcut-anchor";
-// The button's key in the session header and in the sidebar header. Pressed, it is the popover's
-// anchor, so a click opens beside the button that asked.
+// The button's key in the session header, the sidebar header (older hosts) and the titlebar's
+// trailing cluster. Pressed, it is the popover's anchor, so a click opens beside the button that
+// asked.
 const HEADER_TRIGGER = "inbox-pill-header-trigger";
 const SIDEBAR_TRIGGER = "inbox-pill-sidebar-trigger";
+const TITLEBAR_TRIGGER = "inbox-pill-titlebar-trigger";
+// After Task Graph's titlebar badge (order 10), still in the titlebar trailing cluster.
+const TITLEBAR_ORDER = 11;
 // An invisible 1 pt box on the sidebar header's trailing edge. The sidebar button cannot anchor
 // the popover itself: its own right edge is only 32 pt in, so the popover would open over the
 // sidebar's list. This box sits on the edge the sidebar is actually laid out to, so the popover
@@ -66,6 +70,23 @@ const TIMEOUT = 20;
 // Bounded exact-session detail reads and replied tombstones per window.
 const MAX_DETAILS = 40;
 const MAX_REPLIED = 256;
+
+// The host publishes the contract it implements as `ctx.contract` (bridge/ctx.rs). `titlebar.end`
+// arrived in contract 1.22; older hosts keep the sidebar-header placement instead.
+const TITLEBAR_END_MINOR = 22;
+
+function contractAtLeast(version, major, minor) {
+    if (typeof version !== "string") {
+        return false;
+    }
+    const match = /^(\d+)\.(\d+)/.exec(version);
+    if (match == null) {
+        return false;
+    }
+    const hostMajor = Number(match[1]);
+    const hostMinor = Number(match[2]);
+    return hostMajor > major || (hostMajor === major && hostMinor >= minor);
+}
 
 function num(v) {
     return typeof v === "number" ? v : undefined;
@@ -133,6 +154,10 @@ module.exports = plugin.defineWindow(function (ctx) {
     const Dialog = ctx.GetService("Dialog");
     const Toast = ctx.GetService("Toast");
     const Commands = ctx.GetService("Commands");
+
+    // Modern hosts place the migrated "sidebar" choice in titlebar.end; older hosts keep the
+    // sidebar-header trigger so the stored position never disappears.
+    const legacySidebar = !contractAtLeast(ctx.contract, 1, TITLEBAR_END_MINOR);
 
     const changed = ctx.CreateSignal();
     const filter = ctx.CreateEditor();
@@ -2137,6 +2162,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     // again after its popover closes.
     let headerSlot = null;
     let sidebarSlot = null;
+    let titlebarSlot = null;
 
     // While the popover shows, its ages tick.
     let ticking = false;
@@ -2160,6 +2186,9 @@ module.exports = plugin.defineWindow(function (ctx) {
                     }
                     if (shows("sidebar") && sidebarSlot) {
                         sidebarSlot.Refresh();
+                    }
+                    if (shows("sidebar") && titlebarSlot) {
+                        titlebarSlot.Refresh();
                     }
                     break;
                 }
@@ -2233,7 +2262,7 @@ module.exports = plugin.defineWindow(function (ctx) {
                 anchorKey: anchor == null ? SHORTCUT_ANCHOR : anchor,
                 triggerKey: anchor ?? undefined,
                 side: "bottom",
-                align: buttonPosition.Get() === "sidebar" ? "start" : "end",
+                align: sidebarLayout() ? "start" : "end",
                 gap: 6,
             });
         }
@@ -3477,7 +3506,7 @@ module.exports = plugin.defineWindow(function (ctx) {
             const h = hover.shown(hoverState);
             const q = query();
             // The layout decides which side keeps the reply card's room, so it is part of the memo.
-            const sidebar = buttonPosition.Get() === "sidebar";
+            const sidebar = sidebarLayout();
             const version = changed.Version() + ":" + (current ? current.id : "") + ":" + q + ":" + (h || "") + ":" + Theme.Current().id + ":" + Theme.IsDark() + ":" + I18n.Locale().id + ":" + (sidebar ? "sidebar" : "") + ":" + (partial ? "partial" : "full");
             const hoverEntry = h != null ? entryOf(h) : null;
             const hoverQuestion = hoverEntry && hoverEntry.blocked && hoverEntry.blocked.kind === "question" ? hoverEntry.blocked : null;
@@ -3566,9 +3595,10 @@ module.exports = plugin.defineWindow(function (ctx) {
 
     // Hiding the button leaves the shortcut available.
     const buttonHidden = Store.Value("buttonHidden", false);
-    // Where the button shows: beside Review in the session header (the default), in the sidebar's
-    // header, or Rune's titlebar. One button at a time; the shortcut works with any of them, and
-    // with none when a slot is absent or the button is hidden.
+    // Where the button shows: beside Review in the session header (the default), at the end of
+    // the titlebar (the stored "sidebar" choice, migrated; older hosts keep the sidebar header
+    // under that key), or Rune's own titlebar item. One button at a time; the shortcut works with
+    // any of them, and with none when a slot is absent or the button is hidden.
     const buttonPosition = Store.Value("buttonPosition", "header");
     // How far back Recent reaches: a number of days, or 0 for no limit. Catch up and Working are
     // unaffected, and an older session is only hidden, never dropped.
@@ -3577,6 +3607,18 @@ module.exports = plugin.defineWindow(function (ctx) {
     // Whether this placement's button shows now: it is the chosen one and the button isn't hidden.
     function shows(name) {
         return buttonPosition.Get() === name && !buttonHidden.Get();
+    }
+
+    // The old sidebar geometry applies only on hosts that predate titlebar.end. The stored
+    // "sidebar" key is now the titlebar.end choice on modern hosts.
+    function sidebarLayout() {
+        return legacySidebar && buttonPosition.Get() === "sidebar";
+    }
+
+    // The titlebar placement's label names the migrated choice on modern hosts, and the old
+    // sidebar choice on hosts without titlebar.end.
+    function sidebarPositionLabel() {
+        return I18n.T(legacySidebar ? "setting.position.sidebar" : "setting.position.titlebar");
     }
 
     historyEntry(ctx, function (id) {
@@ -3674,7 +3716,7 @@ module.exports = plugin.defineWindow(function (ctx) {
                 value: buttonPosition.Get(),
                 options: [
                     { value: "header", label: I18n.T("setting.position.header") },
-                    { value: "sidebar", label: I18n.T("setting.position.sidebar") },
+                    { value: "sidebar", label: sidebarPositionLabel() },
                     { value: "rune", label: I18n.T("setting.position.rune") },
                 ],
                 onChange: view.Handler(function (event) {
@@ -3721,8 +3763,9 @@ module.exports = plugin.defineWindow(function (ctx) {
     // -----------------------------------------------------------------------------------------
     // The button, in whichever placement slots its position names.
 
-    // The same button in the session header and the sidebar header: the inbox icon and, with
-    // something to catch up, its count in a small tag to the right of the icon. Its box is a fixed
+    // The same button in the session header and (on older hosts) the sidebar header: the inbox
+    // icon and, with something to catch up, its count in a small tag to the right of the icon.
+    // Its box is a fixed
     // 32 by 28 points in every state - 1 pt padding, the 16 pt glyph, the 13 pt count slot, 2 pt
     // padding - so nothing in the header moves as the count changes or the popover opens and
     // closes. The tag sits in its own slot beside the glyph rather than over it: the inbox ink
@@ -3829,6 +3872,80 @@ module.exports = plugin.defineWindow(function (ctx) {
         });
     }
 
+    // The titlebar.end trigger: the same inbox glyph and count, in a compact fixed 28 pt row with
+    // room between the glyph and the count badge. The badge always shows 0, 1 … 9+ so the control
+    // never changes width or disappears at zero; the accessible label and help carry the exact
+    // counts and the bound shortcut. It is standalone: the titlebar has no session requirement.
+    const TITLEBAR_W = 46;
+    const TITLEBAR_H = 28;
+    const TITLEBAR_ICON_LEFT = 4;
+    const TITLEBAR_BADGE_W = 18;
+    const TITLEBAR_BADGE_H = 16;
+    const TITLEBAR_BADGE_RIGHT = 4;
+
+    function titlebarTrigger(view) {
+        const count = urgentCount();
+        const working = sections.working.length;
+        const open = Popover.IsOpen(POPOVER) === true;
+        const title = I18n.T("pill.title", { count: count, working: working });
+        // The shortcut Rune actually has bound, so a remap shows correctly.
+        const keys = Commands.Keybind(ctx.id + ".toggle");
+        const help = keys ? title + "  " + keys : title;
+        const version = "titlebar:" + count + ":" + working + ":" + (open ? "open" : "closed") + ":" + (keys || "") + ":" + Theme.Current().id + ":" + Theme.IsDark() + ":" + I18n.Locale().id;
+        return view.Memo("titlebar-trigger", version, function () {
+            const tag = count > BADGE_MAX ? BADGE_MAX + "+" : String(count);
+            const inner = ui.row({
+                key: TITLEBAR_TRIGGER,
+                role: "button",
+                w: TITLEBAR_W,
+                h: TITLEBAR_H,
+                radius: 6,
+                hover: "surface-hover",
+                press: "surface-press",
+                hoverTransition: "instant",
+                selected: open,
+                label: title,
+                help: help,
+                onPress: view.Handler(function () {
+                    toggle(TITLEBAR_TRIGGER);
+                }),
+            }, [
+                ui.box({
+                    pin: { top: (TITLEBAR_H - 16) / 2, left: TITLEBAR_ICON_LEFT },
+                    w: 16,
+                    h: 16,
+                    center: true,
+                }, [
+                    ui.icon("inbox", { size: 16, color: open ? "accent" : "icon-base" }),
+                ]),
+                ui.box({
+                    key: TITLEBAR_TRIGGER + "-count",
+                    pin: { top: (TITLEBAR_H - TITLEBAR_BADGE_H) / 2, right: TITLEBAR_BADGE_RIGHT },
+                    w: TITLEBAR_BADGE_W,
+                    h: TITLEBAR_BADGE_H,
+                    radius: TITLEBAR_BADGE_H / 2,
+                    center: true,
+                    fill: "accent",
+                    enter: "none",
+                    exit: "none",
+                }, [
+                    // 11 pt medium tabular in an 18 pt pill leaves air around `9+` and each count.
+                    ui.text(tag, {
+                        size: 11,
+                        weight: "medium",
+                        lineHeight: TITLEBAR_BADGE_H,
+                        color: "text-on-accent",
+                        tabular: true,
+                        noWrap: true,
+                        tracking: 0.1,
+                    }),
+                ]),
+            ]);
+            // The memo keys its root, so the button's own key sits a level down.
+            return ui.row({}, [inner]);
+        });
+    }
+
     headerSlot = ctx.AddSlot({
         id: "header-trigger",
         at: "session.header",
@@ -3841,16 +3958,30 @@ module.exports = plugin.defineWindow(function (ctx) {
         },
     });
 
-    sidebarSlot = ctx.AddSlot({
-        id: "sidebar-trigger",
-        at: "sidebar.header",
-        render: function (view, _props) {
-            if (!shows("sidebar")) {
-                return null;
-            }
-            return trigger(view, SIDEBAR_TRIGGER);
-        },
-    });
+    if (legacySidebar) {
+        sidebarSlot = ctx.AddSlot({
+            id: "sidebar-trigger",
+            at: "sidebar.header",
+            render: function (view, _props) {
+                if (!shows("sidebar")) {
+                    return null;
+                }
+                return trigger(view, SIDEBAR_TRIGGER);
+            },
+        });
+    } else {
+        titlebarSlot = ctx.AddSlot({
+            id: "titlebar-trigger",
+            at: "titlebar.end",
+            order: TITLEBAR_ORDER,
+            render: function (view, _props) {
+                if (!shows("sidebar")) {
+                    return null;
+                }
+                return titlebarTrigger(view);
+            },
+        });
+    }
 
     // -----------------------------------------------------------------------------------------
     // The titlebar button, for Rune's default placement.
@@ -3893,7 +4024,7 @@ module.exports = plugin.defineWindow(function (ctx) {
             }
             // The shortcut needs an anchor even when its button is hidden, in a slot this layout
             // lacks, or in a narrow window. This box has no action, fill or outline.
-            const pin = buttonPosition.Get() === "sidebar" ? { top: 36, left: 16 } : { top: 36, right: 16 };
+            const pin = sidebarLayout() ? { top: 36, left: 16 } : { top: 36, right: 16 };
             return ui.box({ pin: pin, w: 1, h: 1 }, [
                 ui.box({ key: SHORTCUT_ANCHOR, w: 1, h: 1 }),
             ]);

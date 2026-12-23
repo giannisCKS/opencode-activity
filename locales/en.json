@@ -57,6 +57,7 @@
   "setting.position.description": "Where the inbox button shows. Its shortcut opens the inbox wherever it is, and when it is hidden.",
   "setting.position.header": "Next to Review",
   "setting.position.sidebar": "Sidebar header",
+  "setting.position.titlebar": "Titlebar end",
   "setting.position.rune": "Rune default",
   "setting.recent.title": "Recent history",
   "setting.recent.description": "How far back the Recent group lists sessions. Catch up and Working always show every session.",

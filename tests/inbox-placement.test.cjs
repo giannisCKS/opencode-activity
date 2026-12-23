@@ -496,6 +496,7 @@ function boot(options) {
     }
     const ctx = {
         id: "inbox-pill",
+        contract: o.contract === undefined ? "1.23" : o.contract,
         GetService: function (name) { return services[name]; },
         CreateSignal: signal,
         CreateEditor: editor,
@@ -547,7 +548,7 @@ function latestEnv() {
     return recorded.envs[recorded.envs.length - 1];
 }
 
-test("the init run hands the view the sidebar placement, and the other placements false", async function () {
+test("the init run keeps the left room on modern titlebar.end and mirrors it only on legacy sidebar hosts", async function () {
     const needs = [session("needs0", "waiting-permission")];
 
     const header = boot({ position: "header", sessions: needs });
@@ -560,14 +561,19 @@ test("the init run hands the view the sidebar placement, and the other placement
     drawPopover(rune);
     assert.equal(latestEnv().sidebar, false, "Rune's titlebar placement keeps the left room");
 
-    const sidebar = boot({ position: "sidebar", sessions: needs });
+    const titlebar = boot({ position: "sidebar", sessions: needs });
+    await tick();
+    drawPopover(titlebar);
+    assert.equal(latestEnv().sidebar, false, "the migrated titlebar.end choice keeps the left room");
+
+    const sidebar = boot({ position: "sidebar", sessions: needs, contract: "1.21" });
     await tick();
     drawPopover(sidebar);
-    assert.equal(latestEnv().sidebar, true, "the sidebar placement mirrors the room");
+    assert.equal(latestEnv().sidebar, true, "an older host's sidebar placement mirrors the room");
 });
 
-test("switching the placement rebuilds the popover, so the room changes side on the next draw", async function () {
-    const h = boot({ position: "header", sessions: [session("needs0", "waiting-permission")] });
+test("switching to the legacy sidebar placement rebuilds the popover, so the room changes side", async function () {
+    const h = boot({ position: "header", sessions: [session("needs0", "waiting-permission")], contract: "1.21" });
     await tick();
 
     drawPopover(h);
@@ -578,11 +584,11 @@ test("switching the placement rebuilds the popover, so the room changes side on 
     drawPopover(h);
     assert.equal(h.view.builds.length, builds, "an unchanged placement reuses the memo");
 
-    // Moved to the sidebar through Settings: the memo version must change with the layout.
+    // Moved to the sidebar through Settings on an older host: the memo version must change.
     h.stores.buttonPosition.Set("sidebar");
     drawPopover(h);
-    assert.equal(latestEnv().sidebar, true, "the popover rebuilds for the new placement");
-    assert.ok(h.view.builds.length > builds, "the placement is part of the memo version");
+    assert.equal(latestEnv().sidebar, true, "the popover rebuilds for the legacy placement");
+    assert.ok(h.view.builds.length > builds, "the legacy layout is part of the memo version");
 
     // And back.
     h.stores.buttonPosition.Set("header");
@@ -590,8 +596,19 @@ test("switching the placement rebuilds the popover, so the room changes side on 
     assert.equal(latestEnv().sidebar, false);
 });
 
-test("a sidebar shortcut aligns the popover's top-left with its always-drawn anchor", async function () {
-    const h = boot({ position: "sidebar", sessions: [session("needs0", "waiting-permission")] });
+test("the migrated titlebar.end placement keeps the left-room popover, not the sidebar layout", async function () {
+    const h = boot({ position: "header", sessions: [session("needs0", "waiting-permission")] });
+    await tick();
+    drawPopover(h);
+    assert.equal(latestEnv().sidebar, false);
+
+    h.stores.buttonPosition.Set("sidebar");
+    drawPopover(h);
+    assert.equal(latestEnv().sidebar, false, "the stored sidebar key maps to titlebar.end geometry");
+});
+
+test("a legacy sidebar shortcut aligns the popover's top-left with its always-drawn anchor", async function () {
+    const h = boot({ position: "sidebar", sessions: [session("needs0", "waiting-permission")], contract: "1.21" });
     await tick();
     h.commands.find(function (c) { return c.id === "toggle"; }).run();
     await tick();
@@ -605,8 +622,20 @@ test("a sidebar shortcut aligns the popover's top-left with its always-drawn anc
     assert.equal(spec.align, "start");
 });
 
-test("the hidden sidebar button leaves the shortcut aligned the same way", async function () {
+test("a migrated titlebar.end shortcut aligns the popover to the end below its always-drawn anchor", async function () {
     const h = boot({ position: "sidebar", sessions: [session("needs0", "waiting-permission")] });
+    await tick();
+    h.commands.find(function (c) { return c.id === "toggle"; }).run();
+    await tick();
+    const spec = h.popover.toggles[h.popover.toggles.length - 1];
+    assert.equal(spec.anchorKey, "inbox-pill-shortcut-anchor");
+    assert.equal(spec.triggerKey, undefined);
+    assert.equal(spec.side, "bottom");
+    assert.equal(spec.align, "end", "same end alignment as the titlebar button");
+});
+
+test("the hidden legacy sidebar button leaves the shortcut aligned the same way", async function () {
+    const h = boot({ position: "sidebar", sessions: [session("needs0", "waiting-permission")], contract: "1.21" });
     await tick();
     h.stores.buttonHidden.Set(true);
     await tick();
@@ -617,8 +646,8 @@ test("the hidden sidebar button leaves the shortcut aligned the same way", async
     assert.equal(spec.align, "start", "hidden button, same sidebar layout");
 });
 
-test("a sidebar click still opens from the edge, the other placements unchanged", async function () {
-    const h = boot({ position: "sidebar", sessions: [session("needs0", "waiting-permission")] });
+test("a legacy sidebar click still opens from the edge, the other placements unchanged", async function () {
+    const h = boot({ position: "sidebar", sessions: [session("needs0", "waiting-permission")], contract: "1.21" });
     await tick();
     h.slotProps["sidebar-trigger"] = {};
     const tree = h.slots.find(function (s) { return s.id === "sidebar-trigger"; }).render(h.view, {});
@@ -640,6 +669,26 @@ test("a sidebar click still opens from the edge, the other placements unchanged"
     assert.equal(below.anchorKey, "inbox-pill-header-trigger");
     assert.equal(below.side, "bottom");
     assert.equal(below.align, "end");
+});
+
+test("a modern titlebar.end click opens below its trigger aligned to the end, with no sidebar slot", async function () {
+    const h = boot({ position: "sidebar", sessions: [session("needs0", "waiting-permission")] });
+    await tick();
+    assert.equal(h.slots.some(function (s) { return s.id === "sidebar-trigger"; }), false);
+    const spec = h.slots.find(function (s) { return s.id === "titlebar-trigger"; });
+    assert.ok(spec);
+    assert.equal(spec.at, "titlebar.end");
+    assert.equal(spec.order, 11);
+    const tree = spec.render(h.view, {});
+    const button = all(tree).find(function (n) { return n.props && n.props.key === "inbox-pill-titlebar-trigger"; });
+    assert.ok(button, "the titlebar trigger draws without a session");
+    button.props.onPress();
+    const toggle = h.popover.toggles[h.popover.toggles.length - 1];
+    assert.equal(toggle.anchorKey, "inbox-pill-titlebar-trigger");
+    assert.equal(toggle.triggerKey, "inbox-pill-titlebar-trigger");
+    assert.equal(toggle.side, "bottom");
+    assert.equal(toggle.align, "end");
+    assert.equal(toggle.gap, 6);
 });
 
 // ---------------------------------------------------------------------------------------------
