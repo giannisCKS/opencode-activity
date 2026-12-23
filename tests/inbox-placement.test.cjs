@@ -124,7 +124,7 @@ function envFor(over) {
     const e = permissionEntry("needs0");
     const base = {
         I18n: I18n,
-        sections: { needs: [e], working: [], recent: [], unread: 0 },
+        sections: { needs: [e], working: [], recent: [], archivedPending: [], unread: 0 },
         now: NOW,
         query: "",
         filter: { Text: function () { return ""; }, Focused: function () { return false; }, Focus: function () {}, Blur: function () {} },
@@ -284,7 +284,7 @@ test("the room is kept with no card shown, in both placements, so nothing moves"
         const w = workingEntry("work0");
         const tree = view.render(viewStub(), envFor({
             sidebar: sidebar,
-            sections: { needs: [], working: [w], recent: [], unread: 0 },
+            sections: { needs: [], working: [w], recent: [], archivedPending: [], unread: 0 },
             hovered: "local:work0",
         }));
         const root = byKey(tree, "inbox-pill-root");
@@ -309,6 +309,41 @@ test("the room's press target and role are the same on either side", function ()
         assert.equal(typeof slot.props.onPress, "function");
         assert.equal(slot.props.h, "full");
     }
+});
+
+test("a navigation-only entry with no blocked payload draws safely and offers no inline reply controls", function () {
+    const nav = {
+        session: { id: "ghost", serverId: "local", title: "Ghost session", directory: "/work/alpha" },
+        status: "approval",
+        since: NOW - 60000,
+        unread: false,
+        blocked: null,
+    };
+    const opened = [];
+    const tree = view.render(viewStub(), envFor({
+        sections: { needs: [nav], working: [], recent: [], archivedPending: [], unread: 0 },
+        hovered: "local:ghost",
+        open: function (e) { opened.push(e.session.id); },
+    }));
+    const row = byKey(tree, "row-local:ghost");
+    assert.ok(row, "the uncertain row draws");
+    assert.match(row.props.label, /waiting\.permission/, "the row still says it is waiting");
+
+    const card = byKey(tree, "inbox-pill-hover-pin-local:ghost");
+    assert.ok(card, "the context card draws safely with a null blocked payload");
+    const nodes = all(card);
+    const keys = nodes.map(function (n) { return n.props && n.props.key; }).filter(Boolean);
+    assert.equal(keys.includes("ans-open"), true, "the card offers navigation only");
+    for (const key of ["perm-once", "perm-always", "perm-reject"]) {
+        assert.equal(keys.includes(key), false, "no inline permission decision: " + key);
+    }
+    assert.equal(nodes.some(function (n) { return n.kind === "field"; }), false, "no inline answer field");
+    const buttons = nodes.filter(function (n) { return n.kind === "button"; });
+    assert.equal(buttons.length, 1, "only the Open session button");
+    buttons[0].props.onPress();
+    assert.deepEqual(opened, ["ghost"]);
+    row.props.onPress();
+    assert.deepEqual(opened, ["ghost", "ghost"]);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -605,4 +640,167 @@ test("a sidebar click still opens from the edge, the other placements unchanged"
     assert.equal(below.anchorKey, "inbox-pill-header-trigger");
     assert.equal(below.side, "bottom");
     assert.equal(below.align, "end");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Permission scope: fully displayed or navigation-only review
+
+function permissionEnv(blocked, over) {
+    const entry = permissionEntry("needs0");
+    entry.blocked = blocked;
+    return envFor(Object.assign({
+        sections: { needs: [entry], working: [], recent: [], archivedPending: [], unread: 0 },
+    }, over || {}));
+}
+
+test("a safe permission card shows the canonical scope and every argument without a hidden cap", function () {
+    const input = [];
+    for (let i = 0; i < 12; i++) {
+        input.push("arg" + i + ": value " + i);
+    }
+    const blocked = {
+        kind: "permission",
+        id: "p1",
+        sessionId: "needs0",
+        text: "Write files in /work/alpha",
+        message: "message field must not be shown",
+        input: input,
+    };
+    const decided = [];
+    const opened = [];
+    const tree = view.render(viewStub(), permissionEnv(blocked, {
+        decide: function (_b, decision) { decided.push(decision); },
+        open: function (e) { opened.push(e.session.id); },
+    }));
+    const card = byKey(tree, "inbox-pill-hover-pin-local:needs0");
+    assert.ok(card);
+    const nodes = all(card);
+    const said = nodes.filter(function (n) { return n.kind === "text"; }).map(function (n) { return n.props.text; });
+
+    // Canonical action/resources text, not the raw message field.
+    assert.equal(said.includes("Write files in /work/alpha"), true);
+    assert.equal(said.includes("message field must not be shown"), false);
+    assert.equal(view.permissionNeedsReview(blocked), false);
+
+    // All twelve arguments render in full: no eight-item cap, no truncation, wrapping kept.
+    for (const line of input) {
+        assert.equal(said.includes(line), true, line);
+    }
+    const argNodes = nodes.filter(function (n) { return n.kind === "text" && input.indexOf(n.props.text) !== -1; });
+    assert.equal(argNodes.length, input.length);
+    for (const arg of argNodes) {
+        assert.equal(arg.props.wrap, true);
+        assert.equal(arg.props.truncate, undefined);
+        assert.equal(arg.props.noWrap, undefined);
+    }
+    // The row itself never carries a clipped scope preview; the full scope is in the card.
+    const rowTexts = all(byKey(tree, "row-local:needs0")).filter(function (n) { return n.kind === "text"; }).map(function (n) { return n.props.text; });
+    assert.equal(rowTexts.includes("Write files in /work/alpha"), false);
+    assert.equal(rowTexts.some(function (t) { return String(t).indexOf("arg0") !== -1; }), false);
+
+    // Decision controls remain the normal three, wired to the explicit decision callback.
+    const buttons = nodes.filter(function (n) { return n.kind === "button"; });
+    assert.deepEqual(buttons.map(function (b) { return b.props.key; }), ["perm-reject", "perm-always", "perm-once"]);
+    for (const b of buttons) {
+        assert.equal(typeof b.props.onPress, "function");
+        assert.equal(b.props.disabled, false);
+    }
+    buttons[0].props.onPress();
+    buttons[1].props.onPress();
+    buttons[2].props.onPress();
+    assert.deepEqual(decided, ["reject", "always", "once"]);
+    assert.deepEqual(opened, []);
+
+    // Keyboard card parity is unchanged.
+    assert.deepEqual(byKey(tree, "inbox-pill-hover").props.keys, ["Escape", "ArrowRight"]);
+});
+
+test("a reviewOnly permission offers only Open session review, with no decision controls or scope preview", function () {
+    const blocked = {
+        kind: "permission",
+        id: "p1",
+        sessionId: "needs0",
+        text: "Write /secret/path",
+        input: ["path: /secret/path", "mode: overwrite"],
+        reviewOnly: true,
+    };
+    const opened = [];
+    const decided = [];
+    const tree = view.render(viewStub(), permissionEnv(blocked, {
+        open: function (e) { opened.push(e.session.id); },
+        decide: function (_b, decision) { decided.push(decision); },
+    }));
+    const card = byKey(tree, "inbox-pill-hover-pin-local:needs0");
+    assert.ok(card);
+    const nodes = all(card);
+    const said = nodes.filter(function (n) { return n.kind === "text"; }).map(function (n) { return n.props.text; });
+
+    // Clear review wording, and no misleading preview of the withheld scope.
+    assert.equal(said.includes("permission.reviewTitle"), true);
+    assert.equal(said.includes("permission.reviewNote"), true);
+    assert.equal(said.some(function (t) { return String(t).indexOf("/secret/path") !== -1; }), false);
+    assert.equal(said.includes("path: /secret/path"), false);
+    assert.equal(said.includes("mode: overwrite"), false);
+
+    // Exactly one navigation control: Open session, keyed for the controller's focus contract.
+    const buttons = nodes.filter(function (n) { return n.kind === "button"; });
+    assert.equal(buttons.length, 1);
+    assert.equal(buttons[0].props.key, "ans-open");
+    assert.equal(buttons[0].props.key, view.REVIEW_KEY);
+    assert.equal(buttons[0].props.text, "answer.open");
+    assert.equal(buttons[0].props.variant, "primary");
+    for (const forbidden of ["perm-reject", "perm-always", "perm-once"]) {
+        assert.equal(nodes.some(function (n) { return n.props && n.props.key === forbidden; }), false, forbidden);
+    }
+    assert.equal(nodes.some(function (n) { return n.kind === "field"; }), false);
+    buttons[0].props.onPress();
+    assert.deepEqual(opened, ["needs0"]);
+    assert.deepEqual(decided, []);
+
+    // The row says review, never the withheld scope; the card keeps its keyboard exit keys.
+    const rowTexts = all(byKey(tree, "row-local:needs0")).filter(function (n) { return n.kind === "text"; }).map(function (n) { return n.props.text; });
+    assert.equal(rowTexts.includes("permission.reviewNote"), true);
+    assert.equal(rowTexts.some(function (t) { return String(t).indexOf("/secret/path") !== -1; }), false);
+    assert.deepEqual(byKey(tree, "inbox-pill-hover").props.keys, ["Escape", "ArrowRight"]);
+    assert.equal(typeof card.children[0].props.onKey, "function");
+    assert.equal(view.permissionNeedsReview(blocked), true);
+    assert.equal(byKey(card, "ans-open"), buttons[0]);
+});
+
+test("a permission payload that cannot be shown completely fails closed to review only", function () {
+    const bad = [
+        { kind: "permission", id: "p1", sessionId: "needs0", text: "", input: [] },
+        { kind: "permission", id: "p1", sessionId: "needs0", text: "   ", input: [] },
+        { kind: "permission", id: "p1", sessionId: "needs0", text: "Read", input: null },
+        { kind: "permission", id: "p1", sessionId: "needs0", text: "Read", input: "a: 1" },
+        { kind: "permission", id: "p1", sessionId: "needs0", text: "Read", input: ["a: 1", { nested: true }] },
+        { kind: "permission", id: "p1", sessionId: "needs0", text: "Read", input: ["a: 1", 7] },
+        { kind: "permission", id: "p1", sessionId: "needs0" },
+        { kind: "permission", id: "p1", sessionId: "needs0", reviewOnly: true, text: "Read", input: [] },
+    ];
+    for (const blocked of bad) {
+        const opened = [];
+        const tree = view.render(viewStub(), permissionEnv(blocked, {
+            open: function (e) { opened.push(e.session.id); },
+        }));
+        const card = byKey(tree, "inbox-pill-hover-pin-local:needs0");
+        assert.ok(card, "card still draws: " + JSON.stringify(blocked));
+        const nodes = all(card);
+        assert.equal(view.permissionNeedsReview(blocked), true, JSON.stringify(blocked));
+        assert.deepEqual(
+            nodes.filter(function (n) { return n.kind === "button"; }).map(function (n) { return n.props.key; }),
+            ["ans-open"],
+            JSON.stringify(blocked),
+        );
+        assert.equal(nodes.some(function (n) { return n.props && /^perm-/.test(String(n.props.key || "")); }), false);
+        const said = nodes.filter(function (n) { return n.kind === "text"; }).map(function (n) { return n.props.text; });
+        assert.equal(said.includes("permission.reviewTitle"), true);
+        assert.equal(said.includes("permission.reviewNote"), true);
+        // The shape that failed validation is never echoed as a partial scope preview.
+        if (blocked.text === "Read") {
+            assert.equal(said.includes("Read"), false);
+        }
+        byKey(card, "ans-open").props.onPress();
+        assert.deepEqual(opened, ["needs0"]);
+    }
 });

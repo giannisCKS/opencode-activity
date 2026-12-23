@@ -5,7 +5,12 @@
 //
 // The dialog reads only the app's own server (`local:`), lists both archive states across every
 // project, and opens a session only when a row is picked. Its Status filter is a view over the
-// loaded rows, so it never changes the read. It writes nothing: no archive, restore or delete.
+// loaded rows, so it never changes the read. While open it listens to exact local lifecycle events
+// (`{ server: "local" }`) so rows, new roots, renames and tombstones update live, refreshes on
+// local reconnect through the same state-preserving refresh, and offers explicit refresh for
+// reconciliation. Its one write is Unarchive, on an archived row's own button: a PATCH
+// of that session with `archived: false`, exactly what the app's session menu sends to restore one.
+// A refused write becomes a safe catalog toast; reconciliation is explicit, never automatic.
 // Project labels come from the app's project list, best effort; a failure there only falls back to
 // folder names.
 
@@ -23,8 +28,9 @@ const TICK = 30;
 // The read's own bound: a hung answer becomes a failed page with Retry, not a stuck dialog.
 const TIMEOUT = 20;
 
-// `ctx` is the window context; `open` is the shared `Dialog.AnyOpen` guard the Inbox already uses.
-module.exports = function register(ctx) {
+// `ctx` is the window context; `onRestored` is called only after a confirmed restore, so shared
+// state (Inbox/History) can update without waiting for a duplicate event.
+module.exports = function register(ctx, onRestored) {
     const Server = ctx.GetService("Server");
     const Dialog = ctx.GetService("Dialog");
     const Popover = ctx.GetService("Popover");
@@ -33,6 +39,7 @@ module.exports = function register(ctx) {
     const System = ctx.GetService("System");
     const Layout = ctx.GetService("Layout");
     const Theme = ctx.GetService("Theme");
+    const Toast = ctx.GetService("Toast");
 
     const changed = ctx.CreateSignal();
     // The picker's own invalidation: its text and options redraw the popover without invalidating
@@ -41,24 +48,96 @@ module.exports = function register(ctx) {
     const filter = ctx.CreateEditor();
     // The project picker's own search text: transient, never part of the controller's state.
     const projectFilter = ctx.CreateEditor();
-    // One deferred focus at a time: a newer intent, or a close, cancels an older deferral, so a
-    // close/open/close race can never move the keyboard to an obsolete target.
+    // One deferred focus at a time: a newer intent, a close or a reopen cancels an older deferral,
+    // so a close/open/close race can never move the keyboard to an obsolete target.
     let focusIntent = 0;
+    let dialogGen = 0;
+    // The row the keyboard is on, by id, so a row removal can move focus to its neighbour or the
+    // search field; the last drawn visible order is the neighbour source. `focusedRowIntent` is the
+    // focus intent that put the keyboard there, so a newer user move or filter change is never
+    // overridden by an older automatic reconciliation.
+    let focusedRowId = null;
+    let focusedRowIntent = 0;
+    let lastRows = [];
     // The row the keyboard is on, by id, so the list can scroll it into view after a move.
     let scrollTo = null;
     // The host is dismissing the dialog (Esc or a click outside): closing it again from the
     // controller would be a second, pointless Close while the host is already tearing it down.
     let dismissing = false;
+    // A remote-origin window can be refused local event subscriptions. Reads and navigation stay
+    // available, but the local restore write fails closed rather than probing denied access.
+    let localDenied = false;
+
+    const restoredCb = typeof onRestored === "function" ? onRestored : null;
 
     const ctrl = history.createController({
         now: function () {
             return System.Now();
         },
+        defer: function (fn) {
+            task.defer(fn);
+        },
         onRedraw: function () {
+            reconcileFocus();
             changed.Fire();
         },
         fetch: function (path) {
             return Server.RequestAsync("GET", path, undefined, { timeout: TIMEOUT });
+        },
+        // The one write: the same session path and body the app's session menu uses to restore a
+        // session. The allowlist is enforced here too: encoded local session only, archived false
+        // only. A hung write is the read's own timeout, so the button cannot spin forever.
+        write: function (path, body) {
+            if (localDenied) {
+                return Promise.resolve({ ok: false, status: 403 });
+            }
+            if (typeof path !== "string" || !/^local:\/api\/session\/[^/?#]+$/.test(path)) {
+                return Promise.resolve({ ok: false, status: 400 });
+            }
+            if (body == null || typeof body !== "object" || Array.isArray(body)
+                || Object.keys(body).length !== 1 || body.archived !== false) {
+                return Promise.resolve({ ok: false, status: 400 });
+            }
+            return Server.RequestAsync("PATCH", path, { archived: false }, { timeout: TIMEOUT });
+        },
+        // A failure says so in the catalog's own words and a safe classification, never a raw
+        // response or exception. Only an uncertain outcome offers Retry, whose handler re-reads
+        // the exact local target before writing again.
+        onRestoreFailed: function (info) {
+            const code = info != null && typeof info.code === "string" ? info.code : "restoreUnknown";
+            let key = "history.restoreUnknown";
+            if (code === "accessDenied") {
+                key = "history.accessDenied";
+            } else if (code === "restoreMissing") {
+                key = "history.restoreMissing";
+            } else if (code === "restoreInvalid") {
+                key = "history.restoreInvalid";
+            }
+            const actions = [];
+            if (code === "restoreUnknown") {
+                actions.push({
+                    label: I18n.T("history.retry"),
+                    run: function () {
+                        ctrl.retryRestore(info);
+                    },
+                });
+            }
+            Toast.Show({
+                title: I18n.T("history.unarchive.failed"),
+                description: I18n.T(key),
+                variant: "error",
+                actions: actions,
+            });
+        },
+        onRestored: function (id) {
+            if (restoredCb == null) {
+                return;
+            }
+            try {
+                restoredCb(id);
+            } catch (_err) {
+                // A callback failure must not reverse confirmed state or break the dialog.
+            }
         },
         openDialog: function () {
             Dialog.Open(DIALOG, {});
@@ -66,20 +145,33 @@ module.exports = function register(ctx) {
         closeDialog: function () {
             // Every close route passes here - Esc or an outside click, the shortcut, a picked
             // session - so the picker's popover and any focus it still owes die with the dialog.
+            dialogGen += 1;
+            focusedRowId = null;
+            lastRows = [];
             resetProjectPicker();
             if (!dismissing && Dialog.IsOpen(DIALOG)) {
                 Dialog.Close();
             }
         },
         openSession: function (server, id) {
-            // True only when a tab was actually opened or focused.
-            return Tabs.Open({ server: server, sessionId: id }) != null;
+            // True only when a tab was actually opened or focused; local only, no fallback.
+            if (server !== "local") {
+                return false;
+            }
+            try {
+                return Tabs.Open({ server: server, sessionId: id }) != null;
+            } catch (_err) {
+                return false;
+            }
         },
     });
 
     // A fresh open starts with an empty filter, a walk from the first page, and the keyboard in the
     // search field, so typing narrows at once.
     function open() {
+        dialogGen += 1;
+        focusedRowId = null;
+        lastRows = [];
         filter.SetText("");
         ctrl.setQuery("");
         resetProjectPicker();
@@ -88,18 +180,21 @@ module.exports = function register(ctx) {
         focusLater("session-history-search");
     }
 
-    // Schedule one focus for after the next draw; a later call (or a close) supersedes it. A
-    // picker focus additionally requires that exact popover to still be open.
-    function focusLater(key, inProject) {
+    // Schedule one focus for after the next draw; a later call, a close or a reopen supersedes it.
+    function focusLater(key) {
         focusIntent += 1;
         const mine = focusIntent;
+        const gen = dialogGen;
         task.defer(function () {
-            if (mine !== focusIntent || !Dialog.IsOpen(DIALOG)) {
+            if (mine !== focusIntent || gen !== dialogGen || !Dialog.IsOpen(DIALOG)) {
                 return;
             }
-            if (inProject && !Popover.IsOpen(PROJECT_POPOVER)) {
-                return;
+            if (typeof key === "string" && key.indexOf("history-row-") === 0) {
+                focusedRowId = key.slice("history-row-".length);
+            } else {
+                focusedRowId = null;
             }
+            focusedRowIntent = mine;
             Layout.Focus(key);
         });
     }
@@ -108,14 +203,63 @@ module.exports = function register(ctx) {
         focusIntent += 1;
     }
 
+    // If the keyboard's row vanished from the filtered list (deleted, archived under a filter,
+    // renamed out of a search, restored out of Archived), move to its next then previous visible
+    // neighbour, else the search field. Guarded by generation + intent; never moves while typing.
+    function reconcileFocus() {
+        const rows = ctrl.rows();
+        const ids = rows.map(function (row) {
+            return row.id;
+        });
+        if (focusedRowId != null && focusedRowIntent === focusIntent && ids.indexOf(focusedRowId) === -1 && Dialog.IsOpen(DIALOG)) {
+            const at = lastRows.indexOf(focusedRowId);
+            let target = null;
+            if (at !== -1) {
+                for (let i = at + 1; i < lastRows.length; i++) {
+                    if (ids.indexOf(lastRows[i]) !== -1) {
+                        target = lastRows[i];
+                        break;
+                    }
+                }
+                if (target == null) {
+                    for (let i = at - 1; i >= 0; i--) {
+                        if (ids.indexOf(lastRows[i]) !== -1) {
+                            target = lastRows[i];
+                            break;
+                        }
+                    }
+                }
+            }
+            if (target == null && ids.length > 0) {
+                target = ids[0];
+            }
+            focusLater(target != null ? "history-row-" + target : "session-history-search");
+        }
+        lastRows = ids;
+    }
+
     filter.Changed.Connect(function (text) {
+        cancelFocusIntent();
+        focusedRowId = null;
         ctrl.setQuery(typeof text === "string" ? text : filter.Text());
     });
+    if (filter.FocusChanged != null && typeof filter.FocusChanged.Connect === "function") {
+        filter.FocusChanged.Connect(function (on) {
+            if (on) {
+                cancelFocusIntent();
+                focusedRowId = null;
+            }
+        });
+    }
 
     // Closing an already-closed picker is a no-op: a stale dismissal must not close anything else.
+    // The field gives the keyboard back too, so a hidden popover never keeps typing.
     function closeProjectPopover() {
         if (Popover.IsOpen(PROJECT_POPOVER)) {
             Popover.Close();
+        }
+        if (projectFilter.Focused()) {
+            projectFilter.Blur();
         }
     }
 
@@ -132,13 +276,24 @@ module.exports = function register(ctx) {
 
     // The picker's text only redraws its own popover; it never enters the controller's state.
     projectFilter.Changed.Connect(function () {
+        cancelFocusIntent();
+        focusedRowId = null;
         projectChanged.Fire();
     });
+    if (projectFilter.FocusChanged != null && typeof projectFilter.FocusChanged.Connect === "function") {
+        projectFilter.FocusChanged.Connect(function (on) {
+            if (on) {
+                cancelFocusIntent();
+                focusedRowId = null;
+            }
+        });
+    }
 
     // The trigger's one action. Opening clears the transient query first, then asks the host for an
-    // anchored menu under the trigger; `triggerKey` gives focus back on any dismissal. The deferred
-    // focus moves the keyboard into the search field unless a newer intent, a closed dialog or a
-    // closed popover makes it stale.
+    // anchored menu under the trigger; `triggerKey` gives focus back on any dismissal. The host
+    // opens the popover focused on its container, so the field's own focus is queued right after
+    // that request, in the same ordered batch, and wins. A deferred focus would race the container
+    // and could run before the field is drawn.
     function toggleProject() {
         if (!Dialog.IsOpen(DIALOG)) {
             return;
@@ -149,6 +304,7 @@ module.exports = function register(ctx) {
             return;
         }
         projectFilter.SetText("");
+        focusedRowId = null;
         Popover.Toggle({
             id: PROJECT_POPOVER,
             anchorKey: PROJECT_TRIGGER,
@@ -157,7 +313,9 @@ module.exports = function register(ctx) {
             align: "start",
             gap: 6,
         });
-        focusLater(PROJECT_SEARCH, true);
+        // A pending focus from the dialog's own open must not land on top of this popover.
+        cancelFocusIntent();
+        Layout.Focus(PROJECT_SEARCH);
     }
 
     // A pick applies the project and closes only this popover. Ignored if the dialog or popover
@@ -166,8 +324,9 @@ module.exports = function register(ctx) {
         if (!Dialog.IsOpen(DIALOG) || !Popover.IsOpen(PROJECT_POPOVER)) {
             return;
         }
-        ctrl.setProject(value);
         cancelFocusIntent();
+        focusedRowId = null;
+        ctrl.setProject(value);
         closeProjectPopover();
     }
 
@@ -183,11 +342,7 @@ module.exports = function register(ctx) {
         }
         scrollTo = 0;
         changed.Fire();
-        task.defer(function () {
-            if (Dialog.IsOpen(DIALOG)) {
-                Layout.Focus("history-row-" + rows[0].id);
-            }
-        });
+        focusLater("history-row-" + rows[0].id);
     });
 
     // While the dialog is open its ages refresh; the loop ends with the dialog.
@@ -234,15 +389,14 @@ module.exports = function register(ctx) {
         const target = rows[next].id;
         scrollTo = next;
         changed.Fire();
-        task.defer(function () {
-            if (Dialog.IsOpen(DIALOG)) {
-                Layout.Focus("history-row-" + target);
-            }
-        });
+        focusLater("history-row-" + target);
     }
 
     function env() {
         const rows = ctrl.rows();
+        lastRows = rows.map(function (row) {
+            return row.id;
+        });
         return {
             I18n: I18n,
             phase: ctrl.state.phase,
@@ -261,9 +415,72 @@ module.exports = function register(ctx) {
             projects: ctrl.projects(),
             version: changed.Version(),
             scrollTo: scrollTo,
+            restoring: ctrl.state.restoring,
+            refreshing: ctrl.state.refreshing === true,
+            stale: ctrl.state.stale === true,
             move: move,
+            refresh: function () {
+                ctrl.refresh();
+            },
             open: function (item) {
-                ctrl.openSession(item);
+                let ok = false;
+                try {
+                    ok = ctrl.openSession(item);
+                } catch (_err) {
+                    ok = false;
+                }
+                if (!ok) {
+                    Toast.Show({
+                        title: I18n.T("history.openFailed"),
+                        variant: "error",
+                    });
+                }
+            },
+            restore: function (item) {
+                const id = item != null && typeof item.id === "string" ? item.id : null;
+                const before = ctrl.rows().map(function (row) {
+                    return row.id;
+                });
+                const at = id != null ? before.indexOf(id) : -1;
+                const gen = dialogGen;
+                // The restore completion may only move focus if the user has not taken focus,
+                // searched, moved the row selection or changed a filter while the write ran.
+                const intent = focusIntent;
+                ctrl.restore(item).then(function (ok) {
+                    // A restored row leaves the Archived view, and its own Unarchive button with it.
+                    // The keyboard then goes to the row that is still there, its next then previous
+                    // visible neighbour, and to the search field when the list is empty.
+                    if (!ok || id == null || gen !== dialogGen || intent !== focusIntent || !Dialog.IsOpen(DIALOG)) {
+                        return;
+                    }
+                    const rows = ctrl.rows();
+                    const ids = rows.map(function (row) {
+                        return row.id;
+                    });
+                    let target = null;
+                    if (ids.indexOf(id) !== -1) {
+                        target = id;
+                    } else if (at !== -1) {
+                        for (let i = at + 1; i < before.length; i++) {
+                            if (ids.indexOf(before[i]) !== -1) {
+                                target = before[i];
+                                break;
+                            }
+                        }
+                        if (target == null) {
+                            for (let i = at - 1; i >= 0; i--) {
+                                if (ids.indexOf(before[i]) !== -1) {
+                                    target = before[i];
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (target == null && ids.length > 0) {
+                        target = ids[0];
+                    }
+                    focusLater(target != null ? "history-row-" + target : "session-history-search");
+                });
             },
             loadMore: function () {
                 ctrl.loadMore();
@@ -272,9 +489,13 @@ module.exports = function register(ctx) {
                 ctrl.retry();
             },
             setTime: function (value) {
+                cancelFocusIntent();
+                focusedRowId = null;
                 ctrl.setTime(value);
             },
             setStatus: function (value) {
+                cancelFocusIntent();
+                focusedRowId = null;
                 ctrl.setStatus(value);
             },
             toggleProject: toggleProject,
@@ -301,6 +522,9 @@ module.exports = function register(ctx) {
                 data.rows.length > 0 ? data.rows[0].id : "",
                 data.rows.length > 0 ? data.rows[data.rows.length - 1].id : "",
                 String(data.scrollTo),
+                data.restoring == null ? "" : data.restoring,
+                data.refreshing ? "refreshing" : "",
+                data.stale ? "stale" : "",
                 Theme.Current().id,
                 Theme.IsDark(),
                 I18n.Locale().id,
@@ -379,4 +603,53 @@ module.exports = function register(ctx) {
             return null;
         },
     });
+
+    // One subscription owner for the open dialog's exact local lifecycle events. The handler is
+    // gated by the controller's dialog generation (closed/idle drops events), so reopen never
+    // duplicates listeners and a closed dialog writes nothing. `{ server: "local" }` keeps the
+    // subscription local; the payload's own serverId and exact type are checked again per event.
+    // A denied local scope or an older host without the selector cannot fail registration.
+    try {
+        if (typeof Server.OnEvent === "function") {
+            for (const type of history.SESSION_EVENTS) {
+                try {
+                    const signal = Server.OnEvent(type, { server: "local" });
+                    if (signal == null || typeof signal.Connect !== "function") {
+                        continue;
+                    }
+                    signal.Connect(function (event) {
+                        if (event == null || typeof event !== "object" || event.serverId !== "local" || event.type !== type) {
+                            return;
+                        }
+                        ctrl.handleEvent(event);
+                    });
+                } catch (_err) {
+                    // Older hosts without the selector or a denied local scope keep read/navigation working.
+                    localDenied = true;
+                }
+            }
+        }
+    } catch (_err) {
+        // A host that refuses even the subscription entry point cannot fail plugin registration.
+        localDenied = true;
+    }
+
+    // Server.Connected is a signal, not an event: only a reconnect (true) while History is open
+    // reconciles through the state-preserving refresh. A reconnect during pagination or a refresh
+    // queues one generation-scoped reconciliation after that read settles instead of dropping the
+    // signal. Offline transitions and closed dialogs do nothing, and a host without
+    // Server.Connected keeps manual refresh working.
+    try {
+        const connection = Server.Connected;
+        if (connection != null && typeof connection.Connect === "function") {
+            connection.Connect(function (connected) {
+                if (connected !== true || !Dialog.IsOpen(DIALOG)) {
+                    return;
+                }
+                ctrl.reconcile();
+            });
+        }
+    } catch (_err) {
+        // A missing or refused connection signal cannot fail registration.
+    }
 };

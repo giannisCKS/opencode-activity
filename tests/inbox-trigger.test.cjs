@@ -24,7 +24,7 @@ const PLUGIN = STAGE;
 const INIT = path.join(PLUGIN, "init.js");
 const NOW = 1765000000000;
 const model = require(path.join(PLUGIN, "model.js"));
-const recorded = { envs: [] };
+const recorded = { envs: [], restore: null };
 
 // ---------------------------------------------------------------------------------------------
 // Stubs
@@ -85,10 +85,14 @@ Module._load = function (request, parent, isMain) {
         return require(path.join(PLUGIN, "model.js"));
     }
     if (request === "@self/view") {
-        // The popover's own view is not under test here; record the environment it is handed.
+        // The popover's own view is not rendered here; record the environment it is handed, while
+        // sharing the view's keyboard identity and permission-review contract with the controller.
+        const actualView = require(path.join(PLUGIN, "view.js"));
         return {
             render: function (_v, env) { recorded.envs.push(env); return null; },
-            key: function () { return "k"; },
+            key: actualView.key,
+            permissionNeedsReview: actualView.permissionNeedsReview,
+            REVIEW_KEY: actualView.REVIEW_KEY,
         };
     }
     if (request === "@self/hover") {
@@ -98,7 +102,9 @@ Module._load = function (request, parent, isMain) {
         return require(path.join(PLUGIN, "reply.js"));
     }
     if (request === "@self/history-entry") {
-        return function () {};
+        return function (_ctx, onRestored) {
+            recorded.restore = typeof onRestored === "function" ? onRestored : null;
+        };
     }
     return originalLoad.call(this, request, parent, isMain);
 };
@@ -107,10 +113,32 @@ Module._load = function (request, parent, isMain) {
 // releasing one fixture's scheduled second cannot wake a loop parked by an older fixture.
 function createTask() {
     const waits = [];
+    const heldDelays = [];
+    let holdWhen = null;
     return {
         waits: waits,
+        heldDelays: heldDelays,
+        // Opt-in: park matching task.delay callbacks so a test can let state change underneath them
+        // before releasing the callback.
+        holdDelays: function (predicate) {
+            holdWhen = typeof predicate === "function" ? predicate : function () { return true; };
+        },
+        releaseDelays: function () {
+            holdWhen = null;
+            const parked = heldDelays.splice(0);
+            for (const item of parked) {
+                item.fn();
+            }
+        },
         defer: function (fn) { setImmediate(fn); return { cancel: function () {} }; },
-        delay: function (_seconds, fn) { setImmediate(fn); return { cancel: function () {} }; },
+        delay: function (seconds, fn) {
+            if (holdWhen != null && holdWhen(seconds)) {
+                heldDelays.push({ seconds: seconds, fn: fn });
+                return { cancel: function () {} };
+            }
+            setImmediate(fn);
+            return { cancel: function () {} };
+        },
         wait: function () {
             return new Promise(function (resolve) { waits.push(resolve); });
         },
@@ -130,14 +158,39 @@ const tick = function () {
     return new Promise(function (resolve) { setImmediate(resolve); });
 };
 
+function connectListener(listeners, fn) {
+    listeners.push(fn);
+    return {
+        Disconnect: function () {
+            const at = listeners.indexOf(fn);
+            if (at !== -1) {
+                listeners.splice(at, 1);
+            }
+        },
+    };
+}
+
 function signal() {
     let version = 0;
     const listeners = [];
     return {
-        Fire: function () { version += 1; for (const fn of listeners) fn(); },
+        Fire: function () { version += 1; for (const fn of listeners.slice()) fn(); },
         Version: function () { return version; },
-        Connect: function (fn) { listeners.push(fn); return { Disconnect: function () {} }; },
-        Once: function (fn) { listeners.push(fn); return { Disconnect: function () {} }; },
+        Connect: function (fn) { return connectListener(listeners, fn); },
+        Once: function (fn) { return connectListener(listeners, fn); },
+    };
+}
+
+function connectionSignal() {
+    const listeners = [];
+    return {
+        Connect: function (fn) { return connectListener(listeners, fn); },
+        fire: function (connected) {
+            for (const fn of listeners.slice()) {
+                fn(connected);
+            }
+        },
+        count: function () { return listeners.length; },
     };
 }
 
@@ -146,25 +199,26 @@ function storeValue(initial) {
     const listeners = [];
     return {
         Get: function () { return value; },
-        Set: function (v) { value = v; for (const fn of listeners) fn(v); },
-        Changed: { Connect: function (fn) { listeners.push(fn); return { Disconnect: function () {} }; } },
+        Set: function (v) { value = v; for (const fn of listeners.slice()) fn(v); },
+        Changed: { Connect: function (fn) { return connectListener(listeners, fn); } },
     };
 }
 
 function editor() {
     let text = "";
+    let focused = false;
     const listeners = { changed: [], keys: [], submitted: [], focus: [] };
     return {
         Text: function () { return text; },
         SetText: function (v) { text = v; for (const fn of listeners.changed) fn(v); },
         Version: function () { return text.length; },
-        Focus: function () {},
-        Blur: function () {},
-        Focused: function () { return false; },
-        Changed: { Connect: function (fn) { listeners.changed.push(fn); return { Disconnect: function () {} }; } },
-        Submitted: { Connect: function (fn) { listeners.submitted.push(fn); return { Disconnect: function () {} }; } },
-        FocusChanged: { Connect: function (fn) { listeners.focus.push(fn); return { Disconnect: function () {} }; } },
-        KeyPressed: { Connect: function (fn) { listeners.keys.push(fn); return { Disconnect: function () {} }; } },
+        Focus: function () { focused = true; },
+        Blur: function () { focused = false; },
+        Focused: function () { return focused; },
+        Changed: { Connect: function (fn) { return connectListener(listeners.changed, fn); } },
+        Submitted: { Connect: function (fn) { return connectListener(listeners.submitted, fn); } },
+        FocusChanged: { Connect: function (fn) { return connectListener(listeners.focus, fn); } },
+        KeyPressed: { Connect: function (fn) { return connectListener(listeners.keys, fn); } },
         listeners: listeners,
     };
 }
@@ -223,6 +277,11 @@ function boot(options) {
         popovers: [],
         reads: null,
         calls: [],
+        opened: [],
+        editors: [],
+        subscriptions: [],
+        listCalls: [],
+        toasts: [],
         rendered: Object.create(null),
         slotProps: Object.create(null),
         task: task,
@@ -235,8 +294,18 @@ function boot(options) {
         events: Object.create(null),
         respond: o.respond || null,
     };
+    const serverConnected = connectionSignal();
+    h.fireConnected = function (connected) {
+        serverConnected.fire(connected);
+    };
+    h.connectedListenerCount = function () {
+        return serverConnected.count();
+    };
+
     const popover = {
         open: o.open === true,
+        // When set, only that popover id is open; null lets tests drive `open` generically.
+        active: null,
         reads: [],
         toggles: [],
         closes: 0,
@@ -245,28 +314,34 @@ function boot(options) {
             // Where the read happened matters: inside the memo build it would only run when the
             // memo rebuilds, so the host could never see the dependency on a redraw.
             popover.reads.push({ id: id, building: h.view ? h.view.building : null });
-            return popover.open;
+            return popover.open && (popover.active == null || popover.active === id);
         },
         Toggle: function (spec) {
             popover.toggles.push(spec);
             popover.open = !popover.open;
+            popover.active = popover.open ? spec.id : null;
         },
         Close: function () {
             popover.closes += 1;
             popover.open = false;
+            popover.active = null;
         },
         // The host's own Escape or outside click: it changes the native state without calling
         // the plugin's Close or Toggle.
         hostDismiss: function (reason) {
             popover.dismissals.push(reason);
             popover.open = false;
+            popover.active = null;
         },
     };
     h.popover = popover;
 
     const services = {
         Sessions: {
-            List: function () { return h.sessions; },
+            List: function (args) {
+                h.listCalls.push(args);
+                return h.sessions;
+            },
             Get: function (id) {
                 if (typeof o.get === "function") {
                     return o.get(id);
@@ -283,7 +358,7 @@ function boot(options) {
                 }
                 return undefined;
             },
-            Routed: function () { return null; },
+            Routed: function () { return typeof o.routed === "function" ? o.routed() : o.routed || null; },
             Changed: h.sessionsChanged,
             RoutedChanged: signal(),
         },
@@ -294,17 +369,31 @@ function boot(options) {
                 return h.respond ? h.respond(method, path, body) : { ok: false, status: 500, json: null };
             },
             EncodeUri: function (s) { return encodeURIComponent(s); },
-            OnEvent: function (name) {
+            Connected: serverConnected,
+            OnEvent: function (name, options) {
+                h.subscriptions.push({ name: name, options: options });
+                if (o.onEventThrows === true || (typeof o.onEventThrows === "function" && o.onEventThrows(name, options))) {
+                    // Official services/session_peer.rs: a remote-origin window can be refused an
+                    // explicit local subscription synchronously.
+                    throw new Error("local subscription scope denied");
+                }
                 return {
                     Connect: function (fn) {
-                        (h.events[name] || (h.events[name] = [])).push(fn);
-                        return { Disconnect: function () {} };
+                        return connectListener(h.events[name] || (h.events[name] = []), fn);
                     },
                 };
             },
         },
         Popover: popover,
-        Tabs: { Open: function () { return null; } },
+        Tabs: {
+            Open: function (spec) {
+                h.opened.push(spec);
+                if (typeof o.tabsOpen === "function") {
+                    return o.tabsOpen(spec);
+                }
+                return { server: spec.server, sessionId: spec.sessionId };
+            },
+        },
         I18n: I18N,
         System: { Now: function () { return NOW; } },
         Theme: { Current: function () { return { id: "light" }; }, IsDark: function () { return false; } },
@@ -323,7 +412,10 @@ function boot(options) {
             Open: function () {},
             Close: function () {},
         },
-        Toast: { Show: function () {}, Info: function () {} },
+        Toast: {
+            Show: function (spec) { h.toasts.push({ kind: "show", spec: spec }); },
+            Info: function (title, description) { h.toasts.push({ kind: "info", title: title, description: description }); },
+        },
         Commands: { Keybind: function () { return o.keybind === undefined ? "Ctrl+L" : o.keybind; } },
         Menu: { OpenAsync: function () { return new Promise(function () {}); } },
     };
@@ -347,7 +439,11 @@ function boot(options) {
         id: "inbox-pill",
         GetService: function (name) { return services[name]; },
         CreateSignal: signal,
-        CreateEditor: editor,
+        CreateEditor: function () {
+            const field = editor();
+            h.editors.push(field);
+            return field;
+        },
         AddPopover: function (spec) { h.popovers.push(spec); return contribution("popover", spec.id, spec); },
         AddCommand: function (spec) { h.commands.push(spec); return contribution("command", spec.id, spec); },
         AddSetting: function (spec) { h.settings.push(spec); return contribution("setting", spec.id, spec); },
@@ -386,6 +482,7 @@ function boot(options) {
     if (o.position) {
         stores.buttonPosition = storeValue(o.position);
     }
+    recorded.restore = null;
     delete require.cache[require.resolve(INIT)];
     require(INIT)(ctx);
     return h;
@@ -1220,12 +1317,306 @@ test("the session header keeps its original 1 pt glyph inset in empty, compact a
     assert.equal(head.children.length, 2);
 });
 
-// Let deferred reads and event handlers finish.
+// ---------------------------------------------------------------------------------------------
+// No automatic writes on enqueue (A2)
+
+// The plugin's own listener for one server event, fired as the host would.
+function enqueue(h, event) {
+    for (const fn of h.events["session.inbox.enqueued"] || []) {
+        fn(event);
+    }
+}
+
+// Deliver an event the way Rune's prefix signals do: exact names and prefix subscriptions both.
+function emit(h, event) {
+    if (event == null || typeof event !== "object" || typeof event.type !== "string") {
+        return;
+    }
+    for (const name of Object.keys(h.events)) {
+        if (event.type === name || (name.slice(-1) === "." && event.type.indexOf(name) === 0)) {
+            for (const fn of h.events[name]) {
+                fn(event);
+            }
+        }
+    }
+}
+
+function userMessage(sessionID, over) {
+    return Object.assign({
+        type: "session.inbox.enqueued",
+        serverId: "local",
+        data: { sessionID: sessionID, item: { type: "user" } },
+    }, over || {});
+}
+
+// A session as the server reports it: the fields the plugin reads plus the ones a real
+// Session.Info carries, so an id or archive-time mistake is caught against a realistic answer.
+function sessionInfo(over) {
+    return Object.assign({
+        id: "ses_arch",
+        projectID: "prj_a",
+        title: "Archived session",
+        time: { created: NOW - 7200000, updated: NOW - 3600000, archived: NOW - 1800000 },
+        location: { directory: "/work/alpha" },
+    }, over || {});
+}
+
+function archivedDetail(id, parentID) {
+    const info = sessionInfo({ id: id });
+    if (parentID !== undefined) {
+        info.parentID = parentID;
+    }
+    return { ok: true, status: 200, json: { data: info } };
+}
+
+function patched(h) {
+    return h.requests.filter(function (r) { return r.method === "PATCH"; });
+}
+
+function writes(h) {
+    return h.requests.filter(function (r) { return r.method !== "GET" && r.method !== "HEAD"; });
+}
+
+function singleLookups(h) {
+    return h.requests.filter(function (r) { return r.method === "GET" && r.path.indexOf("local:/api/session/") === 0; });
+}
+
+// The event's work runs in a spawned task: let its awaits settle.
 async function settle(h) {
     await tick();
     await tick();
     await tick();
 }
+
+test("enqueuing a user message for an archived session never looks it up or writes a restore", async function () {
+    const h = await booted({ sessions: sessionsFor(0, 0), position: "header" });
+    h.respond = function (method, path) {
+        if (method === "GET" && path === "local:/api/session/ses_arch") {
+            return { ok: true, status: 200, json: { data: sessionInfo() } };
+        }
+        if (method === "PATCH" && path === "local:/api/session/ses_arch") {
+            return { ok: true, status: 204, json: null };
+        }
+        return { ok: false, status: 500, json: null };
+    };
+
+    enqueue(h, userMessage("ses_arch"));
+    await settle(h);
+
+    // Automatic unarchive on enqueue was deliberately removed: the server would have answered
+    // archived, but no lookup or archive PATCH is issued.
+    assert.deepEqual(singleLookups(h), []);
+    assert.deepEqual(writes(h), []);
+    assert.deepEqual(patched(h), []);
+});
+
+test("malformed, remote or non-user enqueue events cause no lookup or write", async function () {
+    const h = await booted({ sessions: sessionsFor(0, 0), position: "header" });
+    h.respond = function () {
+        return { ok: true, status: 200, json: { data: sessionInfo({ id: "ses_x" }) } };
+    };
+
+    const ignored = [
+        userMessage("ses_x", { type: undefined }),
+        userMessage("ses_x", { type: "session.inbox.enqueued.extra" }),
+        userMessage("ses_x", { type: "session.inbox.enqueuedx" }),
+        userMessage("ses_x", { type: "session.viewed" }),
+        userMessage("ses_x", { serverId: "remote" }),
+        userMessage("ses_x", { serverId: undefined }),
+        { type: "session.inbox.enqueued", serverId: "local", data: { sessionID: "ses_x", item: { type: "assistant" } } },
+        { type: "session.inbox.enqueued", serverId: "local", data: { sessionID: "ses_x", item: { type: "synthetic" } } },
+        { type: "session.inbox.enqueued", serverId: "local", data: { sessionID: "ses_x", item: { type: "draft" } } },
+        { type: "session.inbox.enqueued", serverId: "local", data: { sessionID: "ses_x", item: { type: "view" } } },
+        { type: "session.inbox.enqueued", serverId: "local", data: { sessionID: "ses_x", item: {} } },
+        { type: "session.inbox.enqueued", serverId: "local", data: { sessionID: "ses_x" } },
+        { type: "session.inbox.enqueued", serverId: "local", data: { item: { type: "user" } } },
+        { type: "session.inbox.enqueued", serverId: "local", data: { sessionID: "", item: { type: "user" } } },
+        { type: "session.inbox.enqueued", serverId: "local", data: { sessionID: 7, item: { type: "user" } } },
+        { type: "session.inbox.enqueued", serverId: "local", data: null },
+        { type: "session.inbox.enqueued", serverId: "local" },
+        null,
+    ];
+    for (const event of ignored) {
+        enqueue(h, event);
+    }
+    // A valid user message is ignored as well now: enqueue never restores anything.
+    enqueue(h, userMessage("ses_x"));
+    await settle(h);
+
+    assert.deepEqual(singleLookups(h), []);
+    assert.deepEqual(writes(h), []);
+});
+
+test("enqueueing never issues an archive PATCH whatever the server would answer", async function () {
+    const answers = [
+        { ok: true, status: 200, json: { data: sessionInfo() } },
+        { ok: false, status: 500, json: null },
+        { ok: true, status: 200, json: null },
+        { ok: true, status: 200, json: { data: { id: "ses_arch", time: { archived: "2" } } } },
+        { ok: true, status: 200, json: { data: { id: "ses_arch", time: { archived: NaN } } } },
+        { ok: true, status: 204, json: null },
+        new Error("offline"),
+    ];
+    for (const answer of answers) {
+        const h = await booted({ sessions: sessionsFor(0, 0), position: "header" });
+        h.respond = function () {
+            if (answer instanceof Error) {
+                throw answer;
+            }
+            return answer;
+        };
+        enqueue(h, userMessage("ses_arch"));
+        await settle(h);
+        assert.deepEqual(singleLookups(h), [], JSON.stringify(answer));
+        assert.deepEqual(patched(h), [], JSON.stringify(answer));
+    }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Alt+digit catch-up navigation
+
+function commandByBind(h, bind) {
+    return h.commands.find(function (c) { return c.bind === bind; });
+}
+
+function caughtUp(id, title, updated) {
+    const s = session(id, "waiting-permission");
+    s.title = title;
+    s.updated = updated;
+    s.directory = "/work/alpha";
+    return s;
+}
+
+function caughtUpSessions() {
+    return [
+        caughtUp("needs_mid", "Silver middle", NOW - 2000000),
+        caughtUp("needs_fresh", "Gold fresh", NOW - 1000000),
+        caughtUp("needs_old", "Gold old", NOW - 3000000),
+    ];
+}
+
+async function pressToggle(h) {
+    h.commands.find(function (c) { return c.id === "toggle"; }).run();
+    await tick();
+}
+
+test("Alt+1 through Alt+9 are hidden editable guarded commands that follow the live inbox popover state", async function () {
+    const h = await booted({ sessions: caughtUpSessions(), position: "header" });
+    const binds = [];
+    for (let n = 1; n <= 9; n++) {
+        const bind = "alt+" + n;
+        binds.push(bind);
+        const command = commandByBind(h, bind);
+        assert.ok(command, bind + " is registered");
+        assert.equal(command.id, "catchup-" + n);
+        assert.equal(command.hidden, true, "hidden from the palette");
+        assert.equal(command.editable, true, "fires while the Filter field holds focus");
+        assert.equal(typeof command.enabled, "function", "reactive enabled guard");
+        assert.equal(typeof command.run, "function");
+    }
+    assert.deepEqual(
+        h.commands.filter(function (c) { return /^alt\+/.test(c.bind || ""); }).map(function (c) { return c.bind; }).sort(),
+        binds.slice().sort()
+    );
+    assert.equal(commandByBind(h, "alt+0"), undefined, "Alt+0 is not claimed");
+    assert.ok(h.commands.find(function (c) { return c.id === "toggle"; }), "existing toggle command stays");
+    assert.ok(h.commands.find(function (c) { return c.id === "button"; }), "existing button command stays");
+
+    // Closed: enabled is read fresh on every call, not cached false.
+    const one = commandByBind(h, "alt+1");
+    const reads = h.popover.reads.length;
+    assert.equal(one.enabled(), false);
+    assert.equal(one.enabled(), false);
+    assert.ok(h.popover.reads.length >= reads + 2, "enabled reads the host's Popover.IsOpen each time");
+    for (const read of h.popover.reads.slice(reads)) {
+        assert.equal(read.id, "inbox");
+        assert.equal(read.building, false, "the enabled guard reads outside a memo build");
+    }
+    const closes = h.popover.closes;
+    assert.equal(one.run(), false, "closed popover declines");
+    assert.equal(h.opened.length, 0);
+    assert.equal(h.popover.closes, closes);
+
+    // Opened through the registered toggle command: the guard follows the host state at once.
+    await pressToggle(h);
+    assert.equal(h.popover.open, true);
+    assert.equal(one.enabled(), true, "enabled follows Popover.IsOpen, not a registration-time flag");
+    const openReads = h.popover.reads.length;
+    h.popover.hostDismiss("escape");
+    assert.equal(one.enabled(), false, "a host-dismissed popover disables it again");
+    assert.ok(h.popover.reads.length > openReads);
+    h.task.releaseWait();
+    await tick();
+});
+
+test("Alt+digit declines when another popover is open, when the slot is missing, and never claims 0", async function () {
+    const h = await booted({ sessions: [caughtUp("only_need", "Gold need", NOW - 1000000)], position: "header" });
+    assert.equal(commandByBind(h, "alt+0"), undefined);
+    const one = commandByBind(h, "alt+1");
+    const two = commandByBind(h, "alt+2");
+    assert.equal(one.run(), false, "closed declines");
+
+    // Another popover owns the keyboard: IsOpen names only the inbox popover.
+    h.popover.open = true;
+    h.popover.active = "history-project";
+    assert.equal(one.enabled(), false);
+    assert.equal(one.run(), false);
+    assert.equal(h.opened.length, 0);
+    assert.equal(h.popover.open, true);
+
+    // Inbox open with one slot: the missing second slot declines and leaves the popover open.
+    h.popover.active = "inbox";
+    assert.equal(one.enabled(), true);
+    assert.equal(two.enabled(), true, "enabled tracks the popover, not the slot count");
+    assert.equal(two.run(), false, "missing slot declines");
+    assert.equal(h.opened.length, 0);
+    assert.equal(h.popover.open, true);
+    assert.equal(h.popover.closes, 0);
+
+    // The existing open path opens the selected session and closes the popover.
+    assert.equal(one.run(), null);
+    assert.deepEqual(h.opened, [{ server: "local", sessionId: "only_need" }]);
+    assert.equal(h.popover.open, false);
+});
+
+test("Alt+digit follows displayed Catch up order and filter, ignoring Working and Recent", async function () {
+    const working = session("work_gold", "busy");
+    working.title = "Gold working";
+    working.updated = NOW - 4000000;
+    working.directory = "/work/alpha";
+    const recent = session("recent_gold", "idle");
+    recent.title = "Gold recent";
+    recent.updated = NOW - 500000;
+    recent.directory = "/work/alpha";
+    const h = await booted({
+        sessions: caughtUpSessions().concat([working, recent]),
+        position: "header",
+    });
+    const filter = h.editors[0];
+
+    await pressToggle(h);
+    assert.equal(h.popover.open, true);
+    assert.equal(filter.Text(), "", "opening clears the filter");
+    assert.equal(commandByBind(h, "alt+2").run(), null);
+    assert.deepEqual(h.opened, [{ server: "local", sessionId: "needs_mid" }], "second displayed Catch up row");
+    assert.equal(h.popover.open, false, "opening a session closes the popover");
+
+    await pressToggle(h);
+    filter.SetText("gold");
+    assert.equal(commandByBind(h, "alt+2").run(), null);
+    assert.equal(h.opened[1].sessionId, "needs_fresh", "second filtered row in displayed order");
+
+    await pressToggle(h);
+    filter.SetText("gold");
+    assert.equal(commandByBind(h, "alt+3").run(), false, "Working and Recent rows are not Catch up slots");
+    assert.equal(h.opened.length, 2);
+    assert.equal(h.popover.open, true, "declining leaves the popover open");
+    filter.SetText("silver");
+    assert.equal(commandByBind(h, "alt+1").run(), null);
+    assert.equal(h.opened[2].sessionId, "needs_mid", "a filter change while open is read fresh");
+    h.task.releaseWait();
+    await tick();
+});
 
 // ---------------------------------------------------------------------------------------------
 // Archived sessions: family aggregation, pending owners, and live archive events
@@ -1338,7 +1729,7 @@ function liveReads(h) {
     }).length;
 }
 
-function sectionsOf(h) {
+function envOf(h) {
     recorded.envs.length = 0;
     const spec = h.popovers.find(function (p) { return p.id === "inbox"; });
     const fakeView = {
@@ -1348,20 +1739,47 @@ function sectionsOf(h) {
     };
     spec.render(fakeView, {});
     assert.ok(recorded.envs.length > 0, "the popover rendered its sections");
-    return recorded.envs[recorded.envs.length - 1].sections;
+    return recorded.envs[recorded.envs.length - 1];
+}
+
+function sectionsOf(h) {
+    return envOf(h).sections;
+}
+
+function archivedPendingOf(sec) {
+    assert.ok(Array.isArray(sec.archivedPending), "sections expose an archivedPending array");
+    return sec.archivedPending;
 }
 
 function liveRespond(live, over) {
     const answers = over || {};
-    return function (method, path) {
+    return function (method, path, body) {
         if (method === "GET" && path.indexOf("local:/api/session?") === 0) {
+            if (/[?&]archived=true(&|$)/.test(path)) {
+                return { ok: true, status: 200, json: { data: answers.archived || [] } };
+            }
             return { ok: true, status: 200, json: { data: live } };
+        }
+        if (method === "GET" && /^local:\/api\/session\/[^?]+$/.test(path)) {
+            const id = decodeURIComponent(path.slice("local:/api/session/".length));
+            if (answers.single && Object.prototype.hasOwnProperty.call(answers.single, id)) {
+                const answer = answers.single[id];
+                return typeof answer === "function" ? answer(method, path, body) : answer;
+            }
+            if (answers.archivedIds && answers.archivedIds.indexOf(id) !== -1) {
+                const info = sessionInfo({ id: id });
+                return { ok: true, status: 200, json: { data: info } };
+            }
+            return { ok: false, status: 404, json: null };
         }
         if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
             return { ok: true, status: 200, json: { data: answers.permissions || [] } };
         }
         if (method === "GET" && path.indexOf("local:/api/form") === 0) {
             return { ok: true, status: 200, json: { data: answers.forms || [] } };
+        }
+        if (typeof answers.request === "function") {
+            return answers.request(method, path, body);
         }
         return { ok: false, status: 500, json: null };
     };
@@ -1373,7 +1791,7 @@ function deferred() {
     return { promise: promise, resolve: resolve };
 }
 
-test("pending permissions and forms for archived owners are skipped before claiming a live root", async function () {
+test("pending permissions and forms for archived owners move to navigation-only archivedPending, not live roots", async function () {
     const rootA = modelSession("root_a", { status: "idle" });
     const liveChildA = modelSession("live_a", { parentId: "root_a", status: "idle" });
     const archChildA = modelSession("arch_a", { parentId: "root_a", status: "idle" });
@@ -1384,9 +1802,10 @@ test("pending permissions and forms for archived owners are skipped before claim
         sessions: [rootA, liveChildA, archChildA, rootB, liveChildB, archChildB],
         position: "header",
         respond: liveRespond([rootA, liveChildA, rootB, liveChildB], {
+            archivedIds: ["arch_a", "arch_b"],
             permissions: [
-                { id: "perm_arch", sessionID: "arch_a", action: "write", resources: ["a"] },
-                { id: "perm_live", sessionID: "live_a", action: "read", resources: ["b"] },
+                { id: "perm_arch", sessionID: "arch_a", action: "write", resources: ["/work/alpha/notes.txt"], save: ["/work/alpha/notes.txt"] },
+                { id: "perm_live", sessionID: "live_a", action: "read", resources: ["/work/alpha/notes.txt"], save: ["/work/alpha/notes.txt"] },
             ],
             forms: [
                 { id: "form_arch", sessionID: "arch_b", title: "Archived form", fields: [{ key: "q", type: "text" }] },
@@ -1402,6 +1821,17 @@ test("pending permissions and forms for archived owners are skipped before claim
     }
     assert.equal(byRoot.root_a, "perm_live");
     assert.equal(byRoot.root_b, "form_live");
+    assert.equal(sec.needs.some(function (e) { return e.session.id === "arch_a" || e.session.id === "arch_b"; }), false, "archived owners never claim a normal Catch up row");
+
+    const pending = archivedPendingOf(sec);
+    const pendingByOwner = Object.create(null);
+    for (const e of pending) {
+        pendingByOwner[e.session.id] = { blocked: e.blocked && e.blocked.id, serverId: e.session.serverId };
+    }
+    assert.deepEqual(pendingByOwner.arch_a, { blocked: "perm_arch", serverId: "local" });
+    assert.deepEqual(pendingByOwner.arch_b, { blocked: "form_arch", serverId: "local" });
+    assert.equal(sec.unread, 0, "archived pending entries are not normal unread totals");
+    assert.equal(sec.working.length, 0);
 });
 
 test("a pending request for an owner the read cannot classify is preserved on its root", async function () {
@@ -1411,7 +1841,7 @@ test("a pending request for an owner the read cannot classify is preserved on it
         sessions: [root, recent],
         position: "header",
         respond: liveRespond([root], {
-            permissions: [{ id: "perm_recent", sessionID: "recent", action: "read", resources: ["b"] }],
+            permissions: [{ id: "perm_recent", sessionID: "recent", action: "read", resources: ["/work/alpha/notes.txt"], save: ["/work/alpha/notes.txt"] }],
         }),
     });
     await settle(h);
@@ -1446,7 +1876,7 @@ test("session.unarchived restores immediately and survives a stale read", async 
         }
         return liveRespond([])(method, path);
     };
-    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: {} });
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "ses_a" } });
     await tick();
     assert.equal(held, true, "the stale read is in flight");
 
@@ -1577,16 +2007,30 @@ test("a pending request under an archived intermediate never claims its live roo
             return undefined;
         },
         respond: liveRespond([root, leaf], {
-            permissions: [{ id: "perm_leaf", sessionID: "leaf", action: "write", resources: ["a"] }],
+            permissions: [{ id: "perm_leaf", sessionID: "leaf", action: "write", resources: ["/work/alpha/notes.txt"], save: ["/work/alpha/notes.txt"] }],
+            // Only verified archive detail (a finite time.archived) classifies the omitted parent;
+            // a missing detail is a deletion, not archive evidence.
+            single: {
+                mid: {
+                    ok: true,
+                    status: 200,
+                    json: { data: { id: "mid", parentID: "root", time: { created: NOW - 200000, updated: NOW - 100000, archived: NOW - 50000 }, location: { directory: "/work/alpha" } } },
+                },
+            },
         }),
     });
     await settle(h);
     const sec = sectionsOf(h);
     assert.deepEqual(sec.needs, []);
     assert.deepEqual(idsOf(sec.recent), ["root"]);
+    const pending = archivedPendingOf(sec);
+    assert.equal(pending.length, 1, "the archived descendant request stays available for navigation");
+    assert.equal(pending[0].session.id, "leaf");
+    assert.equal(pending[0].session.serverId, "local");
+    assert.equal(pending[0].blocked.id, "perm_leaf");
 });
 
-test("archiving an intermediate drops its already published descendant pending request at once", async function () {
+test("archiving an intermediate moves its already published descendant pending request to archivedPending at once", async function () {
     const root = modelSession("root", { status: "idle" });
     const mid = modelSession("mid", { parentId: "root", status: "idle" });
     const leaf = modelSession("leaf", { parentId: "mid", status: "idle" });
@@ -1594,7 +2038,7 @@ test("archiving an intermediate drops its already published descendant pending r
         sessions: [root, mid, leaf],
         position: "header",
         respond: liveRespond([root, mid, leaf], {
-            permissions: [{ id: "perm_leaf", sessionID: "leaf", action: "write", resources: ["a"] }],
+            permissions: [{ id: "perm_leaf", sessionID: "leaf", action: "write", resources: ["/work/alpha/notes.txt"], save: ["/work/alpha/notes.txt"] }],
         }),
     });
     await settle(h);
@@ -1606,6 +2050,10 @@ test("archiving an intermediate drops its already published descendant pending r
     sec = sectionsOf(h);
     assert.deepEqual(sec.needs, []);
     assert.deepEqual(idsOf(sec.recent), ["root"]);
+    const pending = archivedPendingOf(sec);
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].session.id, "leaf");
+    assert.equal(pending[0].blocked.id, "perm_leaf");
 });
 
 test("an archive event while forms are deferred cannot republish a permission collected before it", async function () {
@@ -1621,7 +2069,7 @@ test("an archive event while forms are deferred cannot republish a permission co
                 return { ok: true, status: 200, json: { data: [root, child] } };
             }
             if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
-                return { ok: true, status: 200, json: { data: [{ id: "perm_child", sessionID: "child", action: "write", resources: ["a"] }] } };
+                return { ok: true, status: 200, json: { data: [{ id: "perm_child", sessionID: "child", action: "write", resources: ["/work/alpha/notes.txt"], save: ["/work/alpha/notes.txt"] }] } };
             }
             if (method === "GET" && path.indexOf("local:/api/form") === 0) {
                 formsAsked = true;
@@ -1639,7 +2087,12 @@ test("an archive event while forms are deferred cannot republish a permission co
     for (let i = 0; i < 8; i++) {
         await Promise.resolve();
     }
-    assert.deepEqual(sectionsOf(h).needs, []);
+    const sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, []);
+    const pending = archivedPendingOf(sec);
+    assert.equal(pending.length, 1, "the now-archived pending request moves to navigation-only pending");
+    assert.equal(pending[0].session.id, "child");
+    assert.equal(pending[0].blocked.id, "perm_child");
 });
 
 test("a missed restore reconciles after the first contradictory authoritative read", async function () {
@@ -1665,7 +2118,7 @@ test("a missed restore reconciles after the first contradictory authoritative re
     assert.equal(label(), "Inbox: 0 to catch up, 0 working");
 
     // The next authoritative read still lists it: reconcile the missed restore.
-    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: {} });
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "ses_a" } });
     await settle(h);
     assert.equal(label(), "Inbox: 1 to catch up, 0 working");
 });
@@ -1694,7 +2147,7 @@ test("restore then delete hides at once, and partial omission is not proof of de
     }
     h.respond = liveRespond(fillers);
     for (let i = 0; i < 2; i++) {
-        fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: {} });
+        fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "ses_a" } });
         await settle(h);
         assert.equal(label(), "Inbox: 1 to catch up, 0 working", "a partial omission does not reconcile the restore");
     }
@@ -1719,7 +2172,7 @@ test("archiving an app-unheld intermediate drops its published descendant reques
         sessions: [root],
         position: "header",
         respond: liveRespond([root, mid, leaf], {
-            permissions: [{ id: "perm_leaf", sessionID: "leaf", action: "write", resources: ["a"] }],
+            permissions: [{ id: "perm_leaf", sessionID: "leaf", action: "write", resources: ["/work/alpha/notes.txt"], save: ["/work/alpha/notes.txt"] }],
         }),
     });
     await settle(h);
@@ -1731,6 +2184,10 @@ test("archiving an app-unheld intermediate drops its published descendant reques
     fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "mid" } });
     sec = sectionsOf(h);
     assert.deepEqual(sec.needs, []);
+    const pending = archivedPendingOf(sec);
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].session.id, "leaf");
+    assert.equal(pending[0].blocked.id, "perm_leaf");
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1814,7 +2271,7 @@ test("pending claims roots at 31 and 32 edges, rejects archived endpoints, 33 ed
             sessions: [rootDirSession(), root],
             position: "header",
             respond: liveRespond(live, {
-                permissions: [{ id: "perm_leaf", sessionID: "n0", action: "write", resources: ["a"] }],
+                permissions: [{ id: "perm_leaf", sessionID: "n0", action: "write", resources: ["/work/alpha/notes.txt"], save: ["/work/alpha/notes.txt"] }],
             }),
         });
         await settle(h);
@@ -1824,15 +2281,25 @@ test("pending claims roots at 31 and 32 edges, rejects archived endpoints, 33 ed
         assert.equal(sec.needs[0].blocked.id, "perm_leaf");
 
         const archived = [rootDirSession()].concat(serverChain(edges, false));
+        const archivedRoot = serverNode("n" + edges, null);
+        archivedRoot.time.archived = NOW - 50000;
         const h2 = await booted({
             sessions: [rootDirSession(), root],
             position: "header",
             respond: liveRespond(archived, {
-                permissions: [{ id: "perm_leaf", sessionID: "n0", action: "write", resources: ["a"] }],
+                permissions: [{ id: "perm_leaf", sessionID: "n0", action: "write", resources: ["/work/alpha/notes.txt"], save: ["/work/alpha/notes.txt"] }],
+                single: {
+                    ["n" + edges]: { ok: true, status: 200, json: { data: archivedRoot } },
+                },
             }),
         });
         await settle(h2);
-        assert.deepEqual(sectionsOf(h2).needs, [], "archived root at " + edges + " edges");
+        const archivedSec = sectionsOf(h2);
+        assert.deepEqual(archivedSec.needs, [], "archived root at " + edges + " edges");
+        const archivedPending = archivedPendingOf(archivedSec);
+        assert.equal(archivedPending.length, 1, "archived endpoint pending is navigation-only at " + edges + " edges");
+        assert.equal(archivedPending[0].session.id, "n0");
+        assert.equal(archivedPending[0].blocked.id, "perm_leaf");
     }
 
     // 33 edges: rootOf must reject instead of claiming the intermediate n32 slot.
@@ -1841,7 +2308,7 @@ test("pending claims roots at 31 and 32 edges, rejects archived endpoints, 33 ed
         sessions: [rootDirSession(), middleRoot],
         position: "header",
         respond: liveRespond([rootDirSession()].concat(serverChain(33, true)), {
-            permissions: [{ id: "perm_leaf", sessionID: "n0", action: "write", resources: ["a"] }],
+            permissions: [{ id: "perm_leaf", sessionID: "n0", action: "write", resources: ["/work/alpha/notes.txt"], save: ["/work/alpha/notes.txt"] }],
         }),
     });
     await settle(h33);
@@ -1857,7 +2324,7 @@ test("pending claims roots at 31 and 32 edges, rejects archived endpoints, 33 ed
             serverNode("cy_a", "cy_b"),
             serverNode("cy_b", "cy_a"),
         ], {
-            permissions: [{ id: "perm_cycle", sessionID: "cy_a", action: "write", resources: ["a"] }],
+            permissions: [{ id: "perm_cycle", sessionID: "cy_a", action: "write", resources: ["/work/alpha/notes.txt"], save: ["/work/alpha/notes.txt"] }],
         }),
     });
     await settle(hCycle);
@@ -1869,7 +2336,7 @@ test("pending claims roots at 31 and 32 edges, rejects archived endpoints, 33 ed
         sessions: [rootDirSession(), lonely],
         position: "header",
         respond: liveRespond([rootDirSession(), serverNode("lonely", null)], {
-            permissions: [{ id: "perm_lonely", sessionID: "lonely", action: "write", resources: ["a"] }],
+            permissions: [{ id: "perm_lonely", sessionID: "lonely", action: "write", resources: ["/work/alpha/notes.txt"], save: ["/work/alpha/notes.txt"] }],
         }),
     });
     await settle(hMissing);
@@ -1877,4 +2344,3414 @@ test("pending claims roots at 31 and 32 edges, rejects archived endpoints, 33 ed
     assert.equal(missingSec.needs.length, 1);
     assert.equal(missingSec.needs[0].session.id, "lonely");
     assert.equal(missingSec.needs[0].blocked.id, "perm_lonely");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Scoped local reads, navigation-only archived pending, and explicit strict replies
+
+function localSession(id, over) {
+    return modelSession(id, over);
+}
+
+function permissionItem(id, sessionID, over) {
+    return Object.assign({
+        id: id,
+        sessionID: sessionID,
+        action: "write",
+        resources: ["/work/alpha/notes.txt"],
+        save: ["/work/alpha/notes.txt"],
+        metadata: { input: { path: "/work/alpha/notes.txt" } },
+    }, over || {});
+}
+
+function formItem(id, sessionID, over) {
+    return Object.assign({
+        id: id,
+        sessionID: sessionID,
+        title: "Question",
+        fields: [{ key: "q", type: "text", title: "Why" }],
+    }, over || {});
+}
+
+function entryFor(sec, id) {
+    for (const e of sec.needs) {
+        if (e.blocked && e.blocked.id === id) {
+            return e;
+        }
+    }
+    return null;
+}
+
+function pendingFor(sec, id) {
+    for (const e of sec.archivedPending || []) {
+        if (e.blocked && e.blocked.id === id) {
+            return e;
+        }
+    }
+    return null;
+}
+
+test("lifecycle events require their exact local type and a valid sessionID payload before reading", async function () {
+    const root = localSession("ses_events", { status: "idle" });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root]),
+    });
+    await settle(h);
+    const readsBefore = liveReads(h);
+    const invalid = [
+        { type: "session.viewed.extra", serverId: "local", data: { sessionID: "ses_events" } },
+        { type: "session.viewed", serverId: "remote", data: { sessionID: "ses_events" } },
+        { type: "session.viewed", serverId: undefined, data: { sessionID: "ses_events" } },
+        { type: "session.viewed", serverId: "local", data: null },
+        { type: "session.viewed", serverId: "local", data: { sessionID: "" } },
+        { type: "session.viewed", serverId: "local", data: { sessionID: 7 } },
+        { type: "session.idle", serverId: "local", data: null },
+        { type: "session.idle", serverId: "local", data: { sessionID: "" } },
+        { type: "session.created", serverId: "local", data: null },
+        { type: "session.created", serverId: "local", data: { sessionID: 7 } },
+        { type: "session.archived", serverId: "local", data: {} },
+        { type: "session.unarchived", serverId: "local", data: null },
+        { type: "session.deleted", serverId: "local", data: {} },
+        { type: "session.execution.", serverId: "local", data: { sessionID: "ses_events" } },
+        { type: "session.execution.extra", serverId: "remote", data: { sessionID: "ses_events" } },
+    ];
+    for (const event of invalid) {
+        fire(h, "session.viewed", event);
+        fire(h, "session.idle", event);
+        fire(h, "session.created", event);
+        fire(h, "session.archived", event);
+        fire(h, "session.unarchived", event);
+        fire(h, "session.deleted", event);
+        fire(h, "session.execution.", event);
+    }
+    await settle(h);
+    assert.equal(liveReads(h), readsBefore, "malformed or wrong-server lifecycle events do not trigger a read");
+});
+
+test("a thrown local subscription denial still registers, keeps coverage partial and never writes local replies", async function () {
+    const root = localSession("ses_denied", { status: "idle" });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        onEventThrows: true,
+        respond: liveRespond([root], {
+            permissions: [permissionItem("p_denied", "ses_denied")],
+            request: function (method) {
+                if (method === "POST") {
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        }),
+    });
+    await settle(h);
+    assert.ok(h.subscriptions.length > 0, "local subscriptions were attempted");
+    for (const sub of h.subscriptions) {
+        assert.deepEqual(sub.options, { server: "local" }, "every subscription attempt names the local server");
+    }
+    let env = envOf(h);
+    assert.equal(env.partial, true, "denied local scope keeps coverage partial");
+    const entry = entryFor(env.sections, "p_denied");
+    assert.ok(entry, "the request still renders while local subscriptions are denied");
+    env.decide(entry.blocked, "once");
+    await settle(h);
+    assert.equal(writes(h).length, 0, "no local write is attempted after denied access");
+    assert.ok(entryFor(sectionsOf(h), "p_denied"), "the request stays published rather than being dropped");
+    assert.match(JSON.stringify(h.toasts), /inbox\.accessDenied/, "the failure is access guidance");
+
+    // A later read or open never clears the fail-closed partial state either.
+    h.commands.find(function (c) { return c.id === "toggle"; }).run();
+    await settle(h);
+    h.task.releaseWait();
+    await settle(h);
+    env = envOf(h);
+    assert.equal(env.partial, true, "coverage remains partial after a fresh read");
+    assert.equal(writes(h).length, 0, "opening never writes either");
+});
+
+test("all server event subscriptions are explicitly scoped to local and every request stays local", async function () {
+    const root = localSession("ses_scope", { status: "idle" });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], { permissions: [permissionItem("p_scope", "ses_scope")] }),
+    });
+    await settle(h);
+    assert.ok(h.subscriptions.length > 0, "the plugin subscribes to server events");
+    for (const sub of h.subscriptions) {
+        assert.deepEqual(sub.options, { server: "local" }, sub.name + " subscription is scoped to local");
+    }
+    assert.ok(h.listCalls.some(function (args) { return args && args.server === "local"; }), "local enrichment names the local server");
+    for (const args of h.listCalls) {
+        assert.ok(args && (args.server === "local" || args.server === "*"), "host list read is explicitly scoped");
+    }
+    for (const req of h.requests) {
+        assert.equal(req.path.indexOf("local:"), 0, "request must target local: " + req.path);
+    }
+});
+
+test("remote waiting roots stay navigation-only and open on their own server across local id collisions", async function () {
+    const local = localSession("same", { status: "idle" });
+    const remote = localSession("same", { status: "waiting-permission", serverId: "remote" });
+    const h = await booted({
+        sessions: [local, remote],
+        position: "header",
+        respond: liveRespond([local], {
+            permissions: [permissionItem("p_local", "same")],
+        }),
+    });
+    await settle(h);
+    const env = envOf(h);
+    const localRow = env.sections.needs.find(function (e) { return e.session.serverId === "local"; });
+    const remoteRow = env.sections.needs.find(function (e) { return e.session.serverId === "remote"; });
+    assert.ok(localRow, "the local claim is a normal row");
+    assert.equal(localRow.blocked.id, "p_local");
+    assert.ok(remoteRow, "the remote waiting root remains visible for navigation");
+    assert.equal(remoteRow.session.id, "same");
+    assert.equal(remoteRow.blocked, null, "remote waiting status carries no local reply target");
+    assert.equal(writes(h).length, 0, "remote waiting status writes nothing");
+
+    env.open(remoteRow);
+    assert.deepEqual(h.opened, [{ server: "remote", sessionId: "same" }], "navigation stays on the originating server, never local");
+    assert.equal(h.popover.closes, 1, "opening closes the popover");
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "same" } });
+    const sec = sectionsOf(h);
+    assert.equal(sec.needs.some(function (e) { return e.session.serverId === "local"; }), false, "local archived root leaves Catch up");
+    assert.ok(sec.needs.some(function (e) { return e.session.serverId === "remote"; }), "remote root is not hidden by local archive state");
+    const archived = archivedPendingOf(sec);
+    assert.ok(archived.some(function (e) { return e.session.id === "same" && e.session.serverId === "local"; }), "local pending under archived owner gives safe owner navigation");
+    assert.equal(writes(h).length, 0);
+});
+
+test("archiving a live owner moves its pending request to archivedPending; unarchive restores and delete clears it", async function () {
+    const root = localSession("root", { status: "idle" });
+    const child = localSession("child", { parentId: "root", status: "idle" });
+    const h = await booted({
+        sessions: [root, child],
+        position: "header",
+        respond: liveRespond([root, child], {
+            permissions: [permissionItem("p_move", "child")],
+        }),
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    assert.equal(entryFor(sec, "p_move").session.id, "root");
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "child" } });
+    sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, []);
+    const pending = archivedPendingOf(sec);
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].session.id, "child");
+    assert.equal(pending[0].session.serverId, "local");
+    assert.equal(pending[0].blocked.id, "p_move");
+    assert.equal(sec.unread, 0);
+
+    // Unarchive returns the pending request to the live family.
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "child" } });
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.equal(entryFor(sec, "p_move").session.id, "root", "unarchived pending returns to its live family");
+    assert.equal(archivedPendingOf(sec).length, 0);
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "child" } });
+    assert.equal(archivedPendingOf(sectionsOf(h)).length, 1);
+    fire(h, "session.deleted", { type: "session.deleted", serverId: "local", data: { sessionID: "child" } });
+    sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, []);
+    assert.deepEqual(archivedPendingOf(sec), [], "deletion wins over archived pending");
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.deepEqual(archivedPendingOf(sec), [], "a still-returned archived request cannot resurrect a deleted owner");
+});
+
+test("a reply event clears archivedPending at once", async function () {
+    const root = localSession("root", { status: "idle" });
+    const child = localSession("child", { parentId: "root", status: "idle" });
+    const permissions = [permissionItem("p_arch_reply", "child")];
+    const h = await booted({
+        sessions: [root, child],
+        position: "header",
+        respond: liveRespond([root, child], { permissions: permissions }),
+    });
+    await settle(h);
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "child" } });
+    assert.equal(archivedPendingOf(sectionsOf(h)).length, 1);
+
+    emit(h, { type: "permission.replied", serverId: "local", data: { sessionID: "child", requestID: "p_arch_reply" } });
+    permissions.splice(0, permissions.length);
+    assert.equal(archivedPendingOf(sectionsOf(h)).length, 0, "the answered archived request leaves at once");
+    await settle(h);
+    assert.equal(archivedPendingOf(sectionsOf(h)).length, 0);
+});
+
+test("a partial active page does not guess a pending request is archived; unknown owner is not lost", async function () {
+    // The active page is full (500 rows) and omits an older known owner; omission is not archive.
+    const oldRoot = localSession("old_root", { status: "idle", created: NOW - 500000, updated: NOW - 400000 });
+    const fillers = [];
+    for (let i = 0; i < 500; i++) {
+        fillers.push({
+            id: "filler_" + i,
+            parentID: null,
+            time: { created: NOW - 600000, updated: NOW - 300000 },
+            location: { directory: "/work/alpha" },
+        });
+    }
+    const h = await booted({
+        sessions: [oldRoot],
+        position: "header",
+        respond: liveRespond(fillers, {
+            permissions: [permissionItem("p_partial", "old_root")],
+            // A 503 detail read cannot classify the omitted owner: unknown, never archived.
+            single: { old_root: { ok: false, status: 503, json: null } },
+        }),
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    assert.equal(entryFor(sec, "p_partial"), null, "unknown owner never claims a live reply target");
+    assert.equal(sec.needs.length, 1, "a partial omission stays available for safe navigation");
+    assert.equal(sec.needs[0].session.id, "old_root");
+    assert.equal(sec.needs[0].blocked, null, "unknown visibility carries no local reply target");
+    assert.deepEqual(archivedPendingOf(sec), [], "a partial omission is never a confirmed archive");
+    assert.deepEqual(idsOf(sec.recent), [], "an uncertain owner is not also a Recent row");
+
+    // Authoritative archive evidence for an owner absent from the active page gives safe navigation.
+    const root = localSession("root", { status: "idle" });
+    const ghost = sessionInfo({ id: "ghost_arch" });
+    const h2 = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], {
+            permissions: [permissionItem("p_unknown", "ghost_arch")],
+            archived: [ghost],
+            single: { ghost_arch: { ok: true, status: 200, json: { data: ghost } } },
+        }),
+    });
+    await settle(h2);
+    sec = sectionsOf(h2);
+    assert.deepEqual(sec.needs, [], "an archived owner never claims the live root");
+    const pending = archivedPendingOf(sec);
+    const ghostEntry = pendingFor(sec, "p_unknown");
+    assert.ok(ghostEntry, "the confirmed archived pending request is navigation-only");
+    assert.equal(ghostEntry.session.id, "ghost_arch");
+    assert.equal(ghostEntry.session.serverId, "local");
+
+    // No authoritative archive evidence (503 detail): it still must not claim a live root, remains
+    // safe to navigate with no reply target, and is never placed in the archived group.
+    const h3 = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], {
+            permissions: [permissionItem("p_fail", "ghost_fail")],
+            single: { ghost_fail: { ok: false, status: 503, json: null } },
+        }),
+    });
+    await settle(h3);
+    sec = sectionsOf(h3);
+    assert.equal(entryFor(sec, "p_fail"), null, "unknown owner never claims a live root");
+    const uncertain = sec.needs.find(function (e) { return e.session.id === "ghost_fail"; });
+    assert.ok(uncertain, "unknown owner still remains available for safe navigation");
+    assert.equal(uncertain.blocked, null, "unknown visibility carries no local reply target");
+    assert.deepEqual(archivedPendingOf(sec), [], "unknown owner is never placed in archivedPending");
+});
+
+test("multiple urgent requests for one root surface the next after a reply and never duplicate rows", async function () {
+    const root = localSession("root", { status: "idle" });
+    const child1 = localSession("child1", { parentId: "root", status: "idle" });
+    const child2 = localSession("child2", { parentId: "root", status: "idle" });
+    const permissions = [
+        permissionItem("p_first", "child1"),
+        permissionItem("p_second", "child2"),
+    ];
+    const h = await booted({
+        sessions: [root, child1, child2],
+        position: "header",
+        respond: liveRespond([root, child1, child2], { permissions: permissions }),
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    assert.equal(sec.needs.length, 1, "one live root row, no duplicate rows");
+    assert.equal(sec.needs[0].session.id, "root");
+    assert.equal(sec.needs[0].blocked.id, "p_first");
+
+    emit(h, { type: "permission.replied", serverId: "local", data: { sessionID: "child1", requestID: "p_first" } });
+    permissions.splice(0, 1);
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.equal(sec.needs.length, 1);
+    assert.equal(sec.needs[0].blocked.id, "p_second", "the next urgent request for the root is not dropped");
+});
+
+test("a reply event during an in-flight read cannot republish the answered request or duplicate it", async function () {
+    const root = localSession("ses_live", { status: "idle" });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], {
+            permissions: [permissionItem("p_race", "ses_live")],
+        }),
+    });
+    await settle(h);
+    assert.ok(entryFor(sectionsOf(h), "p_race"));
+
+    const stale = deferred();
+    let held = false;
+    h.respond = function (method, path, body) {
+        if (method === "GET" && path.indexOf("local:/api/session?") === 0 && !held) {
+            held = true;
+            return stale.promise;
+        }
+        return liveRespond([root], { permissions: [permissionItem("p_race", "ses_live")] })(method, path, body);
+    };
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "ses_live" } });
+    await tick();
+    assert.equal(held, true, "the reply race read is in flight");
+
+    emit(h, { type: "permission.replied", serverId: "local", data: { sessionID: "ses_live", requestID: "p_race" } });
+    assert.equal(entryFor(sectionsOf(h), "p_race"), null);
+    stale.resolve({ ok: true, status: 200, json: { data: [root] } });
+    await settle(h);
+    const sec = sectionsOf(h);
+    assert.equal(entryFor(sec, "p_race"), null, "the stale read must not republish the answered request");
+    assert.equal(sec.needs.length, 0, "no stale duplicate row");
+});
+
+test("permission.replied validates exact local type, sessionID and requestID and is keyed per session", async function () {
+    const rootA = localSession("root_a", { status: "idle" });
+    const rootB = localSession("root_b", { status: "idle" });
+    const permissions = [
+        permissionItem("p1", "root_a"),
+        permissionItem("p1", "root_b"),
+    ];
+    const h = await booted({
+        sessions: [rootA, rootB],
+        position: "header",
+        respond: liveRespond([rootA, rootB], { permissions: permissions }),
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    assert.equal(sec.needs.length, 2);
+
+    const malformed = [
+        { type: "permission.replied.extra", serverId: "local", data: { sessionID: "root_a", requestID: "p1" } },
+        { type: "permission.replied", serverId: "remote", data: { sessionID: "root_a", requestID: "p1" } },
+        { type: "permission.replied", serverId: undefined, data: { sessionID: "root_a", requestID: "p1" } },
+        { type: "permission.replied", serverId: "local", data: { sessionID: "root_a", id: "p1" } },
+        { type: "permission.replied", serverId: "local", data: { sessionID: "root_a", requestID: "" } },
+        { type: "permission.replied", serverId: "local", data: { sessionID: "root_a", requestID: 7 } },
+        { type: "permission.replied", serverId: "local", data: { sessionID: "", requestID: "p1" } },
+        { type: "permission.replied", serverId: "local", data: null },
+        { type: "permission.replied", serverId: "local" },
+        null,
+    ];
+    const readsBefore = liveReads(h);
+    for (const event of malformed) {
+        emit(h, event);
+    }
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.equal(sec.needs.length, 2, "malformed or wrong-server reply events change nothing");
+    assert.equal(liveReads(h), readsBefore, "malformed reply events do not trigger a read");
+    emit(h, { type: "permission.replied", serverId: "local", data: { sessionID: "root_a", requestID: "p_other" } });
+    emit(h, { type: "permission.replied", serverId: "local", data: { sessionID: "root_other", requestID: "p1" } });
+    await settle(h);
+    assert.equal(sectionsOf(h).needs.length, 2, "an unmatched reply identity clears nothing");
+
+    emit(h, { type: "permission.replied", serverId: "local", data: { sessionID: "root_a", requestID: "p1" } });
+    permissions.splice(0, 1);
+    sec = sectionsOf(h);
+    assert.equal(sec.needs.length, 1, "only the matching session's request is gone");
+    assert.equal(sec.needs[0].session.id, "root_b");
+    assert.equal(sec.needs[0].blocked.id, "p1");
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.equal(sec.needs.length, 1);
+    assert.equal(sec.needs[0].session.id, "root_b");
+});
+
+test("form.replied and form.cancelled validate exact local payloads and never clear another kind or owner", async function () {
+    const rootA = localSession("root_a", { status: "idle" });
+    const rootB = localSession("root_b", { status: "idle" });
+    const rootC = localSession("root_c", { status: "idle" });
+    const forms = [formItem("f1", "root_a"), formItem("f2", "root_c")];
+    const permissions = [permissionItem("f1", "root_b")];
+    const h = await booted({
+        sessions: [rootA, rootB, rootC],
+        position: "header",
+        respond: liveRespond([rootA, rootB, rootC], {
+            forms: forms,
+            permissions: permissions,
+        }),
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    assert.equal(sec.needs.length, 3);
+
+    const malformedForm = [
+        { type: "form.replied.extra", serverId: "local", data: { sessionID: "root_a", id: "f1" } },
+        { type: "form.replied", serverId: "remote", data: { sessionID: "root_a", id: "f1" } },
+        { type: "form.replied", serverId: undefined, data: { sessionID: "root_a", id: "f1" } },
+        { type: "form.replied", serverId: "local", data: { sessionID: "root_a", requestID: "f1" } },
+        { type: "form.replied", serverId: "local", data: { sessionID: "root_a", id: "" } },
+        { type: "form.replied", serverId: "local", data: { sessionID: "root_a", id: 7 } },
+        { type: "form.replied", serverId: "local", data: null },
+        { type: "form.replied", serverId: "local" },
+        { type: "form.cancelled.extra", serverId: "local", data: { sessionID: "root_c", id: "f2" } },
+        { type: "form.cancelled", serverId: "remote", data: { sessionID: "root_c", id: "f2" } },
+        { type: "form.cancelled", serverId: "local", data: { sessionID: "root_c", requestID: "f2" } },
+        null,
+    ];
+    const readsBefore = liveReads(h);
+    for (const event of malformedForm) {
+        emit(h, event);
+    }
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.equal(sec.needs.length, 3, "malformed or wrong-server form events change nothing");
+    assert.equal(liveReads(h), readsBefore, "malformed form events do not trigger a read");
+    emit(h, { type: "form.replied", serverId: "local", data: { sessionID: "root_b", id: "f1" } });
+    emit(h, { type: "form.replied", serverId: "local", data: { sessionID: "root_other", id: "f1" } });
+    emit(h, { type: "form.cancelled", serverId: "local", data: { sessionID: "root_other", id: "f2" } });
+    await settle(h);
+    assert.equal(sectionsOf(h).needs.length, 3, "unmatched or wrong-kind form identities clear nothing");
+
+    emit(h, { type: "form.replied", serverId: "local", data: { sessionID: "root_a", id: "f1" } });
+    forms.splice(0, 1);
+    sec = sectionsOf(h);
+    assert.equal(sec.needs.length, 2);
+    assert.equal(sec.needs.some(function (e) { return e.session.id === "root_a"; }), false, "the matching form reply clears its row");
+    assert.ok(sec.needs.some(function (e) { return e.session.id === "root_b" && e.blocked.id === "f1"; }), "the same id on another kind/owner is untouched");
+
+    emit(h, { type: "form.cancelled", serverId: "local", data: { sessionID: "root_c", id: "f2" } });
+    forms.splice(0, 1);
+    sec = sectionsOf(h);
+    assert.equal(sec.needs.length, 1);
+    assert.equal(sec.needs[0].session.id, "root_b");
+});
+
+test("explicit permission reply uses the encoded local path, is single-flight, and clears only on ok && status 204", async function () {
+    const sid = "ses/a b+c=d";
+    const rid = "perm/a b";
+    const root = localSession(sid, { status: "idle" });
+    const permissions = [permissionItem(rid, sid)];
+    let posts = 0;
+    const gate = deferred();
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], {
+            permissions: permissions,
+            request: function (method, path, body) {
+                if (method === "POST" && path === "local:/api/session/" + encodeURIComponent(sid) + "/permission/" + encodeURIComponent(rid) + "/reply") {
+                    posts += 1;
+                    return gate.promise;
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        }),
+    });
+    await settle(h);
+    const env = envOf(h);
+    const entry = entryFor(env.sections, rid);
+    assert.ok(entry, "the pending permission is rendered");
+
+    env.decide(entry.blocked, "once");
+    env.decide(entry.blocked, "always");
+    await tick();
+    assert.equal(posts, 1, "a second click while sending is ignored");
+    const request = h.requests.filter(function (r) { return r.method === "POST"; })[0];
+    assert.equal(request.path, "local:/api/session/" + encodeURIComponent(sid) + "/permission/" + encodeURIComponent(rid) + "/reply");
+    assert.deepEqual(request.body, { decision: "once" });
+    assert.equal(entryFor(sectionsOf(h), rid) !== null, true, "the request stays until the response is confirmed");
+
+    permissions.splice(0, permissions.length);
+    gate.resolve({ ok: true, status: 204, json: null });
+    await settle(h);
+    assert.equal(entryFor(sectionsOf(h), rid), null, "confirmed 204 clears the request");
+    assert.equal(h.toasts.length, 0, "success shows no failure toast");
+
+    // Calling the same explicit action again on the stale handle is revalidated against current state.
+    env.decide(entry.blocked, "once");
+    await settle(h);
+    assert.equal(posts, 1, "a stale handle cannot replay a completed reply");
+});
+
+test("explicit reply failures require strict 204, keep the request, sanitize toasts, and never auto-retry", async function () {
+    const answers = [
+        { ok: true, status: 200, json: { data: "raw response secret" } },
+        { ok: true, status: 202, json: null },
+        { ok: false, status: 400, error: "raw response secret" },
+        { ok: false, status: 401, error: "raw response secret" },
+        { ok: false, status: 403, error: "raw response secret" },
+        { ok: false, status: 404, error: "raw response secret" },
+        { ok: false, status: 409, error: "raw response secret" },
+        { ok: false, status: 500, error: "raw response secret" },
+        { ok: false, status: 0 },
+        new Error("exception secret"),
+    ];
+    for (const answer of answers) {
+        const root = localSession("ses_fail", { status: "idle" });
+        const h = await booted({
+            sessions: [root],
+            position: "header",
+            respond: liveRespond([root], {
+                permissions: [permissionItem("p_fail", "ses_fail")],
+                request: function (method) {
+                    if (method === "POST") {
+                        if (answer instanceof Error) {
+                            throw answer;
+                        }
+                        return answer;
+                    }
+                    return { ok: false, status: 500, json: null };
+                },
+            }),
+        });
+        await settle(h);
+        const env = envOf(h);
+        const entry = entryFor(env.sections, "p_fail");
+        assert.ok(entry);
+        const before = h.requests.filter(function (r) { return r.method === "POST"; }).length;
+        env.decide(entry.blocked, "once");
+        await settle(h);
+        const posts = h.requests.filter(function (r) { return r.method === "POST"; });
+        assert.equal(posts.length, before + 1, "one explicit POST is sent, never retried automatically: " + JSON.stringify(answer));
+        assert.equal(entryFor(sectionsOf(h), "p_fail") !== null, true, "a non-204/failed reply leaves the request pending: " + JSON.stringify(answer));
+        assert.ok(h.toasts.length > 0, "failure gives user guidance: " + JSON.stringify(answer));
+        const text = JSON.stringify(h.toasts);
+        assert.equal(text.indexOf("raw response secret"), -1, "toast never shows raw server body");
+        assert.equal(text.indexOf("exception secret"), -1, "toast never shows exception text");
+        assert.equal(env.sending.kind, "idle", "sending state resets after failure");
+        for (const req of h.requests) {
+            assert.equal(req.path.indexOf("local:"), 0, "failure never widens to another server");
+        }
+    }
+});
+
+test("explicit form reply preserves draft and focus on failure, then clears only on confirmed 204", async function () {
+    const root = localSession("ses_form", { status: "idle" });
+    const forms = [formItem("form/1", "ses_form")];
+    let posts = 0;
+    let first = true;
+    let gate = null;
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], {
+            forms: forms,
+            request: function (method, path) {
+                if (method === "POST" && path === "local:/api/session/ses_form/form/form%2F1/reply") {
+                    posts += 1;
+                    if (first) {
+                        gate = deferred();
+                        return gate.promise;
+                    }
+                    forms.splice(0, forms.length);
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        }),
+    });
+    await settle(h);
+    let env = envOf(h);
+    let entry = entryFor(env.sections, "form/1");
+    assert.ok(entry);
+    h.popover.open = true;
+    env.enterCard(entry);
+    await tick();
+    const textField = h.editors[1];
+    assert.equal(textField.Focused(), true, "the card moved focus into its answer field");
+    textField.SetText("because");
+    env = envOf(h);
+
+    env.submit(entry.blocked);
+    env.submit(entry.blocked);
+    await tick();
+    assert.equal(posts, 1, "a second submit while in flight is ignored");
+    first = false;
+    gate.resolve({ ok: true, status: 200, json: null });
+    await settle(h);
+    assert.equal(entryFor(sectionsOf(h), "form/1") !== null, true, "non-204 2xx does not clear the form");
+    assert.equal(textField.Text(), "because", "the typed draft survives a failed reply");
+    assert.equal(env.draft(entry.blocked).typed.q, "because", "the stored draft survives a failed reply");
+    assert.equal(textField.Focused(), true, "focus stays in the answer field after failure");
+    assert.equal(posts, 1, "the failed send is not retried automatically");
+    assert.ok(h.toasts.length > 0);
+
+    env.submit(entry.blocked);
+    await settle(h);
+    assert.equal(posts, 2, "an explicit retry sends once more");
+    const sent = h.requests.filter(function (r) { return r.method === "POST"; });
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].path, "local:/api/session/ses_form/form/form%2F1/reply");
+    assert.deepEqual(sent[1].body, { answer: { q: "because" } });
+    assert.equal(entryFor(sectionsOf(h), "form/1"), null, "confirmed 204 clears the form");
+    await settle(h);
+    assert.equal(entryFor(sectionsOf(h), "form/1"), null, "a stale read cannot bring the answered form back");
+});
+
+test("explicit replies revalidate the current local request and never write a stale, wrong-kind or remote target", async function () {
+    const root = localSession("ses_reval", { status: "idle" });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], {
+            permissions: [permissionItem("p_reval", "ses_reval")],
+            request: function () {
+                return { ok: true, status: 204, json: null };
+            },
+        }),
+    });
+    await settle(h);
+    const env = envOf(h);
+    const entry = entryFor(env.sections, "p_reval");
+    assert.ok(entry);
+
+    // The request resolves before an old card handle is pressed.
+    h.editors[1].SetText("answer");
+    emit(h, { type: "permission.replied", serverId: "local", data: { sessionID: "ses_reval", requestID: "p_reval" } });
+    env.decide(entry.blocked, "once");
+    env.submit({ id: "p_reval", sessionId: "ses_reval", kind: "question", fields: [{ key: "q", kind: "text", options: [] }] });
+    env.decide({ kind: "permission", id: "p_remote", sessionId: "ses_remote" }, "once");
+    await settle(h);
+    assert.equal(h.requests.filter(function (r) { return r.method === "POST"; }).length, 0, "stale handles never issue a reply write");
+});
+
+test("opening, filtering, navigating, events and explicit replies never issue an archive PATCH", async function () {
+    const root = localSession("ses_nav", { status: "idle" });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], {
+            permissions: [permissionItem("p_nav", "ses_nav")],
+            request: function (method) {
+                if (method === "POST") {
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        }),
+    });
+    await settle(h);
+    let env = envOf(h);
+    const entry = entryFor(env.sections, "p_nav");
+    assert.ok(entry);
+
+    enqueue(h, userMessage("ses_archived"));
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "ses_nav" } });
+    fire(h, "session.idle", { type: "session.idle", serverId: "local", data: { sessionID: "ses_nav" } });
+    fire(h, "session.created", { type: "session.created", serverId: "local", data: { sessionID: "ses_nav" } });
+    env.filter.SetText("nav");
+    env.open(entry);
+    h.commands.find(function (c) { return c.id === "toggle"; }).run();
+    await tick();
+    h.commands.find(function (c) { return c.id === "catchup-1"; }).run();
+    env = envOf(h);
+    const current = entryFor(env.sections, "p_nav");
+    assert.ok(current, "the refreshed pending request is current");
+    env.decide(entry.blocked, "once");
+    await settle(h);
+
+    assert.deepEqual(patched(h), [], "no interaction sends an archive PATCH");
+    assert.equal(h.requests.some(function (r) { return r.method === "DELETE" || r.method === "PUT"; }), false);
+    const post = h.requests.filter(function (r) { return r.method === "POST"; });
+    assert.equal(post.length, 1, "only the explicit reply POST is written");
+    assert.equal(post[0].path, "local:/api/session/ses_nav/permission/p_nav/reply");
+    for (const req of h.requests) {
+        assert.equal(req.path.indexOf("local:"), 0);
+    }
+});
+
+test("multiple pending requests for one archived owner collapse to one navigation-only row", async function () {
+    const root = localSession("root", { status: "idle" });
+    const arch = localSession("arch_owner", { parentId: "root", status: "idle" });
+    const h = await booted({
+        sessions: [root, arch],
+        position: "header",
+        respond: liveRespond([root], {
+            permissions: [
+                permissionItem("p_first", "arch_owner"),
+                permissionItem("p_second", "arch_owner"),
+            ],
+            forms: [formItem("f_first", "arch_owner")],
+            single: { arch_owner: archivedDetail("arch_owner", "root") },
+        }),
+    });
+    await settle(h);
+    const sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, []);
+    const pending = archivedPendingOf(sec);
+    assert.equal(pending.length, 1, "one archived owner yields one pending row");
+    assert.equal(pending[0].session.id, "arch_owner");
+    assert.equal(pending[0].blocked.id, "p_first", "a permission keeps priority over other requests");
+    assert.equal(sec.unread, 0);
+
+    // Unknown visibility (503 detail) has the same one-row collapse, with no reply target.
+    const unknownRoot = localSession("unknown_root", { status: "idle" });
+    const hUnknown = await booted({
+        sessions: [unknownRoot],
+        position: "header",
+        respond: liveRespond([unknownRoot], {
+            permissions: [permissionItem("p_unknown_a", "ghost_owner")],
+            forms: [formItem("f_unknown", "ghost_owner")],
+            single: { ghost_owner: { ok: false, status: 503, json: null } },
+        }),
+    });
+    await settle(hUnknown);
+    const unknownSec = sectionsOf(hUnknown);
+    const unknownRows = unknownSec.needs.filter(function (e) { return e.session.id === "ghost_owner"; });
+    assert.equal(unknownRows.length, 1, "one unknown owner yields one navigation-only row");
+    assert.equal(unknownRows[0].blocked, null, "unknown visibility keeps no reply target");
+    assert.deepEqual(archivedPendingOf(unknownSec), [], "unknown visibility is never archived");
+});
+
+test("an omitted pending owner's detail 404 is a deletion, not archived or navigation evidence", async function () {
+    const root = localSession("root", { status: "idle" });
+    const deleted = localSession("deleted_owner", { parentId: "root", status: "idle" });
+    const h = await booted({
+        sessions: [root, deleted],
+        position: "header",
+        respond: liveRespond([root], {
+            permissions: [permissionItem("p_deleted", "deleted_owner")],
+            single: { deleted_owner: { ok: false, status: 404, json: null } },
+        }),
+    });
+    await settle(h);
+    const sec = sectionsOf(h);
+    assert.equal(entryFor(sec, "p_deleted"), null);
+    assert.equal(sec.needs.some(function (e) { return e.session.id === "deleted_owner"; }), false, "deleted owner has no pending row");
+    assert.deepEqual(archivedPendingOf(sec), [], "404 detail is deletion, never archived evidence");
+});
+
+test("unarchiving one archived ancestor keeps the pending row archived until every archived link is restored", async function () {
+    const root = localSession("root", { status: "idle" });
+    const mid = localSession("mid", { parentId: "root", status: "idle" });
+    const leaf = localSession("leaf", { parentId: "mid", status: "idle" });
+    const h = await booted({
+        sessions: [root, mid, leaf],
+        position: "header",
+        respond: liveRespond([root], {
+            permissions: [permissionItem("p_deep", "leaf")],
+            single: {
+                leaf: archivedDetail("leaf", "mid"),
+                mid: archivedDetail("mid", "root"),
+            },
+        }),
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, []);
+    assert.equal(archivedPendingOf(sec).length, 1);
+    assert.equal(archivedPendingOf(sec)[0].session.id, "leaf");
+
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "leaf" } });
+    sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, [], "one restored link is not enough while mid remains archived");
+    assert.equal(archivedPendingOf(sec).length, 1, "the pending row stays archived");
+    assert.equal(archivedPendingOf(sec)[0].session.id, "leaf");
+
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "mid" } });
+    sec = sectionsOf(h);
+    assert.deepEqual(archivedPendingOf(sec), [], "restoring the last archive link leaves the archived group at once");
+    assert.equal(entryFor(sec, "p_deep"), null, "restore is navigation-only until a fresh read confirms the pending request");
+    const navRow = sec.needs.find(function (e) { return e.session.id === "leaf"; });
+    assert.ok(navRow, "the restored owner remains available for safe navigation");
+    assert.equal(navRow.blocked, null, "restore never turns cached authorization into an action");
+    assert.equal(navRow.session.directory, "/work/alpha");
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.deepEqual(archivedPendingOf(sec), []);
+    const liveEntry = entryFor(sec, "p_deep");
+    assert.ok(liveEntry, "a fresh authoritative read confirms the pending request");
+    assert.equal(liveEntry.session.id, "root");
+});
+
+test("a stale host waiting status after a reply does not resurrect a row until a fresh request arrives", async function () {
+    const root = localSession("ses_wait", { status: "waiting-permission", created: NOW - 100000, updated: NOW - 50000 });
+    const permissions = [permissionItem("p_wait", "ses_wait")];
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], {
+            permissions: permissions,
+            request: function (method) {
+                if (method === "POST") {
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        }),
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    const entry = entryFor(sec, "p_wait");
+    assert.ok(entry);
+    const env = envOf(h);
+    permissions.splice(0, permissions.length);
+    // The host status deliberately stays waiting-permission (stale) after the confirmed reply.
+    env.decide(entry.blocked, "once");
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.equal(entryFor(sec, "p_wait"), null, "the answered request stays gone");
+    assert.deepEqual(sec.needs, [], "the stale host waiting status is ignored");
+
+    // The host clears the stale wait; a fresh permission.asked plus pending brings it back.
+    root.status = "idle";
+    h.sessionsChanged.Fire();
+    await settle(h);
+    root.status = "waiting-permission";
+    permissions.push(permissionItem("p_fresh", "ses_wait"));
+    emit(h, { type: "permission.asked", serverId: "local", data: { sessionID: "ses_wait", id: "p_fresh" } });
+    await settle(h);
+    sec = sectionsOf(h);
+    const fresh = entryFor(sec, "p_fresh");
+    assert.ok(fresh, "a fresh request returns to Catch up");
+    assert.equal(fresh.session.id, "ses_wait");
+});
+
+test("a confirmed reply tombstone blocks a stale server page from resurrecting the request", async function () {
+    const root = localSession("ses_tomb", { status: "idle" });
+    const permissions = [permissionItem("p_tomb", "ses_tomb")];
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], {
+            permissions: permissions,
+            request: function (method) {
+                if (method === "POST") {
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        }),
+    });
+    await settle(h);
+    const env = envOf(h);
+    const entry = entryFor(env.sections, "p_tomb");
+    assert.ok(entry);
+    // The server page keeps listing the answered request even after the confirmed 204.
+    env.decide(entry.blocked, "once");
+    await settle(h);
+    assert.equal(h.requests.filter(function (r) { return r.method === "POST"; }).length, 1);
+    assert.equal(entryFor(sectionsOf(h), "p_tomb"), null, "the confirmed reply clears the request");
+
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "ses_tomb" } });
+    await settle(h);
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "ses_tomb" } });
+    await settle(h);
+    const sec = sectionsOf(h);
+    assert.equal(entryFor(sec, "p_tomb"), null, "the tombstone prevents a stale server page from republishing it");
+    assert.equal(sec.needs.length, 0);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Integration: keyboard review disclosure and direct child-owner navigation
+
+function focusCalls(h) {
+    return h.calls.filter(function (c) { return c.kind === "focus"; }).map(function (c) { return c.key; });
+}
+
+test("keyboard card focus uses the view review key for reviewOnly and navigation-only rows, otherwise perm-once", async function () {
+    const safeRoot = localSession("root_safe_kbd", { status: "idle" });
+    const reviewRoot = localSession("root_review_kbd", { status: "idle" });
+    const reviewChild = localSession("child_review_kbd", { parentId: reviewRoot.id, status: "idle" });
+    const remote = localSession("remote_nav_kbd", { status: "waiting-permission", serverId: "remote" });
+    const h = await booted({
+        sessions: [safeRoot, reviewRoot, reviewChild, remote],
+        position: "header",
+        respond: liveRespond([safeRoot, reviewRoot, reviewChild], {
+            permissions: [
+                permissionItem("p_safe_kbd", safeRoot.id),
+                permissionItem("p_review_kbd", reviewChild.id, {
+                    resources: ["/work/alpha/notes.txt"],
+                    save: ["/work/alpha/notes.txt"],
+                    metadata: { input: { command: ["rm", "-rf", "/work/alpha"] } },
+                }),
+            ],
+        }),
+    });
+    await settle(h);
+    h.popover.open = true;
+    let env = envOf(h);
+    const safe = entryFor(env.sections, "p_safe_kbd");
+    const review = entryFor(env.sections, "p_review_kbd");
+    const nav = env.sections.needs.find(function (e) { return e.session.id === remote.id; });
+    assert.ok(safe, "the safe permission row exists");
+    assert.ok(review, "the reviewOnly permission row exists");
+    assert.ok(nav, "the remote navigation-only row exists");
+    assert.equal(safe.blocked.reviewOnly, false);
+    assert.equal(review.blocked.reviewOnly, true);
+    assert.equal(nav.blocked, null);
+
+    h.calls.length = 0;
+    env.enterCard(safe);
+    await tick();
+    assert.deepEqual(focusCalls(h), ["perm-once"], "a fully disclosed permission focuses Allow once");
+
+    h.calls.length = 0;
+    env = envOf(h);
+    env.enterCard(entryFor(env.sections, "p_review_kbd"));
+    await tick();
+    assert.deepEqual(focusCalls(h), ["ans-open"], "a reviewOnly permission focuses the view REVIEW_KEY");
+
+    h.calls.length = 0;
+    env = envOf(h);
+    env.enterCard(env.sections.needs.find(function (e) { return e.session.id === remote.id; }));
+    await tick();
+    assert.deepEqual(focusCalls(h), ["ans-open"], "a navigation-only row focuses the view REVIEW_KEY");
+});
+
+test("child review navigation opens the actual owner on its explicit server and reviewOnly inline denial never POSTs", async function () {
+    const root = localSession("root_child_review", { status: "idle" });
+    const child = localSession("child_review_owner", { parentId: root.id, status: "idle" });
+    const posts = [];
+    const h = await booted({
+        sessions: [root, child],
+        position: "header",
+        respond: liveRespond([root, child], {
+            permissions: [permissionItem("p_child_review", child.id, {
+                resources: ["/work/secret.txt"],
+                save: ["/work/secret.txt"],
+                metadata: { input: { command: ["rm", "-rf", "/work/secret.txt"] } },
+            })],
+            request: function (method, path, body) {
+                if (method === "POST") {
+                    posts.push({ path: path, body: body });
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        }),
+    });
+    await settle(h);
+    let env = envOf(h);
+    const entry = entryFor(env.sections, "p_child_review");
+    assert.ok(entry, "the child's reviewOnly permission renders under its live root");
+    assert.equal(entry.session.id, root.id, "the live root row groups the child request");
+    assert.equal(entry.blocked.sessionId, child.id, "the request keeps its direct child owner");
+    assert.equal(entry.blocked.reviewOnly, true);
+
+    // Inline Deny/Always/Allow once are all withheld for a reviewOnly request.
+    for (const decision of ["reject", "always", "once"]) {
+        env.decide(entry.blocked, decision);
+        await settle(h);
+    }
+    assert.equal(posts.length, 0, "reviewOnly decisions never POST");
+    assert.ok(h.toasts.some(function (t) { return t.kind === "show" && t.spec && t.spec.variant === "error"; }), "denial is shown without sending");
+
+    env = envOf(h);
+    const still = entryFor(env.sections, "p_child_review");
+    env.open(still);
+    assert.deepEqual(h.opened, [{ server: "local", sessionId: child.id }], "Open session navigates to the actual child owner on its explicit server, never the unrelated root");
+    assert.equal(h.popover.closes, 1, "opening closes the popover");
+
+    // The same child owner is opened when its review moves to the archived pending group.
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: child.id } });
+    env = envOf(h);
+    const archived = pendingFor(env.sections, "p_child_review");
+    assert.ok(archived, "the archived child review row exists");
+    assert.equal(archived.session.id, child.id);
+    env.open(archived);
+    assert.deepEqual(h.opened[h.opened.length - 1], { server: "local", sessionId: child.id }, "archived review navigation also names the owner and explicit server");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Cycle 4 consolidated required regressions
+
+test("local routed suppression ignores remote id collisions and fails closed without local identity", async function () {
+    const local = localSession("same", { status: "idle", created: NOW - 200000, updated: NOW - 100000 });
+    const page = [{
+        id: "same",
+        parentID: null,
+        time: { created: NOW - 200000, updated: NOW - 100000, idle: NOW - 50000, viewed: NOW - 150000 },
+        location: { directory: "/work/alpha" },
+    }];
+
+    const remote = await booted({
+        sessions: [local],
+        position: "header",
+        routed: { serverId: "remote", id: "same" },
+        respond: liveRespond(page),
+    });
+    await settle(remote);
+    const remoteSec = sectionsOf(remote);
+    assert.ok(remoteSec.needs.some(function (e) { return e.session.id === "same" && e.unread; }), "a remote routed id never suppresses the local session");
+
+    const missing = await booted({
+        sessions: [local],
+        position: "header",
+        routed: { id: "same" },
+        respond: liveRespond(page),
+    });
+    await settle(missing);
+    const missingSec = sectionsOf(missing);
+    assert.ok(missingSec.needs.some(function (e) { return e.session.id === "same" && e.unread; }), "a routed identity without serverId is not treated as local");
+
+    const own = await booted({
+        sessions: [local],
+        position: "header",
+        routed: { serverId: "local", id: "same" },
+        respond: liveRespond(page),
+    });
+    await settle(own);
+    const ownSec = sectionsOf(own);
+    assert.equal(ownSec.needs.length, 0, "the local routed session is suppressed");
+    assert.equal(ownSec.unread, 0);
+});
+
+test("a failed directory read keeps prior live and archived pending navigation-only until covered", async function () {
+    const liveRoot = localSession("root_live_keep", { status: "idle" });
+    const archRoot = localSession("root_arch_keep", { status: "idle" });
+    const permissions = [
+        permissionItem("p_live_keep", "root_live_keep"),
+        permissionItem("p_arch_keep", "root_arch_keep"),
+    ];
+    let fail = false;
+    const base = liveRespond([liveRoot, archRoot], { permissions: permissions });
+    const h = await booted({
+        sessions: [liveRoot, archRoot],
+        position: "header",
+        respond: function (method, path, body) {
+            if (fail && method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+                return { ok: false, status: 500, json: null };
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    assert.ok(entryFor(sec, "p_live_keep"));
+    assert.ok(entryFor(sec, "p_arch_keep"));
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "root_arch_keep" } });
+    fail = true;
+    await settle(h);
+    const env = envOf(h);
+    sec = env.sections;
+    assert.equal(env.partial, true, "failed directory read keeps coverage partial");
+    assert.equal(entryFor(sec, "p_live_keep"), null, "failed read strips the old live action");
+    assert.equal(entryFor(sec, "p_arch_keep"), null);
+    const liveRow = sec.needs.find(function (e) { return e.session.id === "root_live_keep"; });
+    assert.ok(liveRow, "previous live pending is retained navigation-only");
+    assert.equal(liveRow.blocked, null);
+    assert.equal(liveRow.status, "approval");
+    assert.ok(pendingFor(sec, "p_arch_keep"), "previous archived pending is retained until authoritative reconciliation");
+    assert.equal(pendingFor(sec, "p_arch_keep").session.id, "root_arch_keep");
+
+    fail = false;
+    permissions.splice(0, permissions.length);
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "root_live_keep" } });
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.equal(sec.needs.length, 0, "a covered empty read reconciles the retained live pending");
+    assert.deepEqual(archivedPendingOf(sec), [], "a covered empty read reconciles the retained archived pending");
+});
+
+test("a truncated directory fan-out keeps prior pending navigation-only until a covered read", async function () {
+    const root = localSession("root_trunc", { status: "idle" });
+    const permissions = [permissionItem("p_trunc", "root_trunc")];
+    const base = liveRespond([root], { permissions: permissions });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: function (method, path, body) {
+            if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+                const hitsRoot = path.indexOf(encodeURIComponent("/work/alpha")) !== -1;
+                return { ok: true, status: 200, json: { data: hitsRoot ? permissions : [] } };
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    assert.ok(entryFor(sectionsOf(h), "p_trunc"));
+
+    for (let i = 0; i < 40; i++) {
+        h.sessions.push(modelSession("filler_" + i, { directory: "/work/d" + i, location: { directory: "/work/d" + i } }));
+    }
+    for (let i = 0; i < 40; i++) {
+        emit(h, { type: "permission.asked", serverId: "local", data: { sessionID: "filler_" + i, id: "asked_" + i } });
+    }
+    await settle(h);
+    const env = envOf(h);
+    const sec = env.sections;
+    assert.equal(env.partial, true, "truncated fan-out keeps coverage partial");
+    assert.equal(entryFor(sec, "p_trunc"), null, "truncated fan-out cannot reconcile the prior request");
+    const row = sec.needs.find(function (e) { return e.session.id === "root_trunc"; });
+    assert.ok(row, "prior pending stays available for navigation");
+    assert.equal(row.blocked, null);
+    assert.equal(row.status, "approval");
+
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "root_trunc" } });
+    await settle(h);
+    assert.ok(entryFor(sectionsOf(h), "p_trunc"), "a covered read reconciles the retained request");
+});
+
+test("a child archived while another candidate hydrates never resurrects its action under root", async function () {
+    const root = localSession("root_sync", { status: "idle" });
+    const child = localSession("child_sync", { parentId: "root_sync", status: "idle" });
+    const ghost = deferred();
+    const rootPage = { id: "root_sync", parentID: null, time: { created: NOW - 200000, updated: NOW - 100000 }, location: { directory: "/work/alpha" } };
+    const childPage = { id: "child_sync", parentID: "root_sync", time: { created: NOW - 200000, updated: NOW - 100000 }, location: { directory: "/work/alpha" } };
+    const permissions = [
+        permissionItem("p_sync_a", "child_sync"),
+        permissionItem("p_sync_b", "ghost_sync"),
+    ];
+    const h = await booted({
+        sessions: [root, child],
+        position: "header",
+        respond: function (method, path) {
+            if (method === "GET" && path.indexOf("local:/api/session?") === 0) {
+                return { ok: true, status: 200, json: { data: [rootPage, childPage] } };
+            }
+            if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+                return { ok: true, status: 200, json: { data: permissions } };
+            }
+            if (method === "GET" && path.indexOf("local:/api/form") === 0) {
+                return { ok: true, status: 200, json: { data: [] } };
+            }
+            if (method === "GET" && path === "local:/api/session/ghost_sync") {
+                return ghost.promise;
+            }
+            return { ok: false, status: 500, json: null };
+        },
+    });
+    await settle(h);
+    assert.ok(h.requests.some(function (r) { return r.method === "GET" && r.path === "local:/api/session/ghost_sync"; }), "the read is waiting on another candidate's hydration");
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "child_sync" } });
+    ghost.resolve({ ok: false, status: 503, json: null });
+    for (let i = 0; i < 20; i++) {
+        await Promise.resolve();
+    }
+    const sec = sectionsOf(h);
+    assert.equal(entryFor(sec, "p_sync_a"), null, "the archived child's action never publishes under the root");
+    assert.equal(entryFor(sec, "p_sync_b"), null);
+    assert.ok(pendingFor(sec, "p_sync_a"), "it is published as navigation-only archived pending instead");
+    assert.equal(pendingFor(sec, "p_sync_a").session.id, "child_sync");
+});
+
+test("shared form editors bind one request, clear on sibling replacement, and ignore a delayed Enter", async function () {
+    const root = localSession("root_form_bind", { status: "idle" });
+    const formA = formItem("form_a", "root_form_bind", { title: "A", fields: [{ key: "whyA", type: "text", title: "Why A" }] });
+    const formB = formItem("form_b", "root_form_bind", { title: "B", fields: [{ key: "whyB", type: "text", title: "Why B" }] });
+    const forms = [formB];
+    const posts = [];
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], {
+            forms: forms,
+            request: function (method, path, body) {
+                if (method === "POST") {
+                    posts.push({ path: path, body: body });
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        }),
+    });
+    await settle(h);
+    h.popover.open = true;
+    let env = envOf(h);
+    let entry = entryFor(env.sections, "form_b");
+    assert.ok(entry);
+    env.enterCard(entry);
+    await tick();
+    const field = h.editors[1];
+    assert.equal(field.Focused(), true);
+    field.SetText("keep B");
+
+    // A sibling replaces B under the same root; editors must not leak B's draft into A.
+    forms.splice(0, forms.length, formA);
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "root_form_bind" } });
+    await settle(h);
+    env = envOf(h);
+    entry = entryFor(env.sections, "form_a");
+    assert.ok(entry, "sibling A replaces B under the same root");
+    assert.equal(field.Text(), "", "B's draft is not disclosed in sibling A");
+    assert.equal(env.draft(entry.blocked).typed.whyB, undefined);
+    field.SetText("secret A");
+
+    // A is cancelled and B returns; editors clear A and restore only B's own draft.
+    forms.splice(0, forms.length, formB);
+    emit(h, { type: "form.cancelled", serverId: "local", data: { sessionID: "root_form_bind", id: "form_a" } });
+    await settle(h);
+    env = envOf(h);
+    entry = entryFor(env.sections, "form_b");
+    assert.ok(entry, "B replaces the cancelled sibling under the same root");
+    assert.equal(field.Text(), "keep B", "only B's saved draft is restored");
+    assert.equal(JSON.stringify(env.draft(entry.blocked)).indexOf("secret A"), -1, "the cancelled sibling's draft is not disclosed");
+
+    // A delayed Enter from A's binding must not submit B.
+    for (const fn of field.listeners.submitted) {
+        fn();
+    }
+    await settle(h);
+    assert.equal(posts.length, 0, "delayed Enter from the old binding is ignored");
+
+    // Fresh typing arms Enter for B's binding and sends only B's own draft.
+    field.SetText("keep B now");
+    for (const fn of field.listeners.submitted) {
+        fn();
+    }
+    await settle(h);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].body.answer.whyB, "keep B now");
+    assert.equal(posts[0].body.answer.whyA, undefined);
+});
+
+test("a sibling draft displaced before disconnect still validates its restored form after reconnect and never POSTs on failure", async function () {
+    const root = localSession("root_sibling_disc", { status: "idle" });
+    const formA = formItem("form_sib_a", root.id, { title: "A", fields: [{ key: "whyA", type: "text", title: "Why A" }] });
+    const formB = formItem("form_sib_b", root.id, { title: "B", fields: [{ key: "whyB", type: "text", title: "Why B" }] });
+    const forms = [formB];
+    const posts = [];
+    let formGets = 0;
+    let failValidation = false;
+    const base = liveRespond([root], { forms: forms });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: function (method, path, body) {
+            if (method === "GET" && path.indexOf("local:/api/form") === 0) {
+                formGets += 1;
+                if (failValidation) {
+                    return { ok: false, status: 500, json: null };
+                }
+                return { ok: true, status: 200, json: { data: forms } };
+            }
+            if (method === "POST") {
+                posts.push({ path: path, body: body });
+                return { ok: true, status: 204, json: null };
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    h.popover.open = true;
+    let env = envOf(h);
+    let entry = entryFor(env.sections, "form_sib_b");
+    assert.ok(entry);
+    const oldAuth = entry.blocked.auth;
+    env.enterCard(entry);
+    await tick();
+    const field = h.editors[1];
+    field.SetText("keep B");
+
+    // A displaces the drafted sibling before the connection drops, so B is not a live blocker at
+    // disconnect time even though its preserved draft still belongs to the pre-disconnect epoch.
+    forms.splice(0, forms.length, formA);
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: root.id } });
+    await settle(h);
+    env = envOf(h);
+    assert.ok(entryFor(env.sections, "form_sib_a"), "A replaces B under the same root before disconnect");
+    assert.equal(field.Text(), "", "B's draft is not disclosed in sibling A");
+
+    h.fireConnected(false);
+    forms.splice(0, forms.length, formB);
+    h.fireConnected(true);
+    await settle(h);
+    env = envOf(h);
+    entry = entryFor(env.sections, "form_sib_b");
+    assert.ok(entry, "B is confirmed fresh after reconnect");
+    assert.notEqual(entry.blocked.auth, oldAuth, "reconnect rotates B's authorization");
+    env.enterCard(entry);
+    await tick();
+    assert.equal(field.Text(), "keep B", "B's own preserved draft is restored under the new binding");
+
+    failValidation = true;
+    const getsBefore = formGets;
+    env.submit(entry.blocked);
+    await settle(h);
+    assert.ok(formGets > getsBefore, "explicit Send validates the restored sibling draft against fresh pending");
+    assert.equal(posts.length, 0, "a failed validation never POSTs the restored sibling draft");
+});
+
+test("restore plus a fresh same-scope read between renders never submits cached typed input under the new authorization", async function () {
+    const root = localSession("root_restore_bind", { status: "idle" });
+    const form = formItem("form_restore_bind", "root_restore_bind", {
+        title: "Restore bind",
+        fields: [{ key: "reply", type: "text", title: "Reply" }],
+    });
+    const posts = [];
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], {
+            forms: [form],
+            request: function (method, path, body) {
+                if (method === "POST") {
+                    posts.push({ path: path, body: body });
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        }),
+    });
+    await settle(h);
+    h.popover.open = true;
+    let env = envOf(h);
+    const first = entryFor(env.sections, "form_restore_bind");
+    assert.ok(first);
+    const oldBlocked = first.blocked;
+    env.enterCard(first);
+    await tick();
+    const field = h.editors[1];
+    field.SetText("cached before restore");
+    assert.equal(typeof recorded.restore, "function", "History restore callback is registered");
+
+    recorded.restore("root_restore_bind");
+    await settle(h);
+    // No intermediate render/binding refresh: the old Submitted listener must already be inert.
+    for (const fn of field.listeners.submitted) {
+        fn();
+    }
+    await settle(h);
+    assert.equal(posts.length, 0, "the old listener never submits cached input under the rotated authorization");
+
+    // A fresh render rebinds the rotated authorization, and only fresh typing re-arms Enter.
+    env = envOf(h);
+    const fresh = entryFor(env.sections, "form_restore_bind");
+    assert.ok(fresh, "a fresh read confirms the form after restore");
+    assert.notEqual(fresh.blocked, oldBlocked);
+    assert.notEqual(fresh.blocked.auth, oldBlocked.auth, "restore rotates the form authorization token");
+    for (const fn of field.listeners.submitted) {
+        fn();
+    }
+    await settle(h);
+    assert.equal(posts.length, 0, "rebinding to the new authorization alone does not arm the old input");
+
+    field.SetText("fresh after restore");
+    for (const fn of field.listeners.submitted) {
+        fn();
+    }
+    await settle(h);
+    assert.equal(posts.length, 1, "fresh input under the confirmed authorization submits once");
+    assert.equal(posts[0].path, "local:/api/session/root_restore_bind/form/form_restore_bind/reply");
+    assert.deepEqual(posts[0].body, { answer: { reply: "fresh after restore" } });
+});
+
+test("permission scope uses canonical action/resources, full args/save, and fails closed to reviewOnly", async function () {
+    const roots = [];
+    const permissions = [];
+    const cases = [];
+    function add(id, over) {
+        const root = localSession("root_" + id, { status: "idle" });
+        roots.push(root);
+        const item = Object.assign({
+            id: id,
+            sessionID: root.id,
+            action: "write",
+            resources: ["/work/alpha/notes.txt"],
+            save: ["/work/alpha/notes.txt"],
+        }, over || {});
+        permissions.push(item);
+        cases.push(id);
+        return root;
+    }
+    add("p_scope_safe", {
+        message: "raw message must not appear",
+        metadata: { input: { path: "/work/alpha/notes.txt", mode: "create" } },
+    });
+    add("p_scope_nosave", { save: undefined, metadata: { input: { path: "/work/alpha/notes.txt" } } });
+    add("p_scope_nested", { metadata: { input: { command: ["rm", "-rf", "/work/alpha"] } } });
+    add("p_scope_many", {
+        metadata: { input: { a0: "0", a1: "1", a2: "2", a3: "3", a4: "4", a5: "5", a6: "6", a7: "7" } },
+    });
+    add("p_scope_unsafe", { action: "write\u202e" });
+    add("p_scope_noaction", { action: "", message: "message fallback must not appear" });
+    add("p_scope_meta", { metadata: { command: "rm -rf /work/alpha" } });
+
+    const h = await booted({
+        sessions: roots,
+        position: "header",
+        respond: liveRespond(roots, { permissions: permissions }),
+    });
+    await settle(h);
+    const env = envOf(h);
+    const safeEntry = entryFor(env.sections, "p_scope_safe");
+    assert.ok(safeEntry);
+    assert.equal(safeEntry.blocked.reviewOnly, false);
+    assert.equal(safeEntry.blocked.text, '"write": ["/work/alpha/notes.txt"]');
+    assert.deepEqual(safeEntry.blocked.input, [
+        '["mode","create"]',
+        '["path","/work/alpha/notes.txt"]',
+        'save: ["/work/alpha/notes.txt"]',
+    ]);
+    assert.equal(JSON.stringify(safeEntry.blocked).indexOf("raw message must not appear"), -1);
+
+    for (const id of cases) {
+        if (id === "p_scope_safe") {
+            continue;
+        }
+        const entry = entryFor(env.sections, id);
+        assert.ok(entry, "reviewOnly request still renders: " + id);
+        assert.equal(entry.blocked.reviewOnly, true, id);
+        assert.deepEqual(entry.blocked.input, [], id);
+        assert.equal(JSON.stringify(entry.blocked).indexOf("message fallback must not appear"), -1, id);
+        assert.equal(JSON.stringify(entry.blocked).indexOf("rm -rf"), -1, id);
+        assert.equal(JSON.stringify(entry.blocked).indexOf("\u202e"), -1, id);
+    }
+
+    // Dispatch itself rejects a reviewOnly permission even when called directly.
+    const bad = entryFor(env.sections, "p_scope_nested");
+    env.decide(bad.blocked, "once");
+    await settle(h);
+    assert.equal(h.requests.filter(function (r) { return r.method === "POST"; }).length, 0, "reviewOnly requests never POST");
+});
+
+test("explicit permission dispatch revalidates the current canonical scope against stale callbacks", async function () {
+    const root = localSession("root_scope", { status: "idle" });
+    const permissions = [permissionItem("p_scope_reval", "root_scope", {
+        action: "write",
+        resources: ["/work/alpha/a.txt"],
+        save: ["/work/alpha/a.txt"],
+        metadata: { input: { path: "/work/alpha/a.txt" } },
+    })];
+    const posts = [];
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], {
+            permissions: permissions,
+            request: function (method, path, body) {
+                if (method === "POST") {
+                    posts.push({ path: path, body: body });
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        }),
+    });
+    await settle(h);
+    let env = envOf(h);
+    const oldEntry = entryFor(env.sections, "p_scope_reval");
+    assert.ok(oldEntry);
+
+    permissions.splice(0, 1, permissionItem("p_scope_reval", "root_scope", {
+        action: "write",
+        resources: ["/work/alpha/b.txt"],
+        save: ["/work/alpha/b.txt"],
+        metadata: { input: { path: "/work/alpha/b.txt" } },
+    }));
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "root_scope" } });
+    await settle(h);
+    env = envOf(h);
+    const newEntry = entryFor(env.sections, "p_scope_reval");
+    assert.ok(newEntry);
+    assert.equal(newEntry.blocked.text, '"write": ["/work/alpha/b.txt"]');
+
+    env.decide(oldEntry.blocked, "once");
+    await settle(h);
+    assert.equal(posts.length, 0, "a stale callback for the previous scope is rejected");
+    env.decide(Object.assign({}, newEntry.blocked, { scopeKey: oldEntry.blocked.scopeKey }), "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "a mismatched scopeKey is rejected");
+
+    env.decide(newEntry.blocked, "once");
+    await settle(h);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].path, "local:/api/session/root_scope/permission/p_scope_reval/reply");
+    assert.deepEqual(posts[0].body, { decision: "once" });
+});
+
+test("after an ambiguous reply, every click needs an exact successful readback; a failed readback never POSTs", async function () {
+    const root = localSession("root_amb", { status: "idle" });
+    const permissions = [permissionItem("p_amb", "root_amb")];
+    let mode = "ok";
+    let posts = 0;
+    const base = liveRespond([root], { permissions: permissions });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: function (method, path, body) {
+            if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+                if (mode === "fail") {
+                    return { ok: false, status: 500, json: null };
+                }
+                if (mode === "gone") {
+                    return { ok: true, status: 200, json: { data: [] } };
+                }
+                return { ok: true, status: 200, json: { data: permissions } };
+            }
+            if (method === "POST") {
+                posts += 1;
+                return { ok: false, status: 500, json: null };
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    let env = envOf(h);
+    const entry = entryFor(env.sections, "p_amb");
+    assert.ok(entry);
+
+    mode = "fail";
+    env.decide(entry.blocked, "once");
+    await settle(h);
+    env = envOf(h);
+    assert.equal(posts, 1);
+    assert.equal(env.sending.kind, "idle");
+    assert.equal(h.toasts.length, 1, "ambiguous reply with failed readback gives guidance");
+
+    // A direct click while the readback still fails must not POST.
+    env.decide(entry.blocked, "reject");
+    await settle(h);
+    assert.equal(posts, 1, "failed readback gates the later click from POSTing");
+
+    // A successful exact readback showing the request still current releases the gate.
+    mode = "ok";
+    env.decide(entry.blocked, "always");
+    await settle(h);
+    assert.equal(posts, 2, "successful readback allows the next explicit decision");
+    const postBodies = h.requests.filter(function (r) { return r.method === "POST"; }).map(function (r) { return r.body; });
+    assert.deepEqual(postBodies[1], { decision: "always" });
+
+    // A successful exact readback showing it gone resolves without POSTing.
+    mode = "gone";
+    env.decide(entry.blocked, "once");
+    await settle(h);
+    assert.equal(posts, 2, "gone readback clears the request without another POST");
+    assert.equal(entryFor(sectionsOf(h), "p_amb"), null);
+});
+
+test("a newer decision invalidates an older ambiguous retry toast and never replays its captured choice", async function () {
+    const root = localSession("root_stale_toast", { status: "idle" });
+    const permissions = [permissionItem("p_stale_toast", "root_stale_toast")];
+    const bodies = [];
+    const base = liveRespond([root], { permissions: permissions });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: function (method, path, body) {
+            if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+                return { ok: true, status: 200, json: { data: permissions } };
+            }
+            if (method === "POST") {
+                bodies.push(body);
+                return { ok: false, status: 500, json: null };
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    const env = envOf(h);
+    const entry = entryFor(env.sections, "p_stale_toast");
+    assert.ok(entry);
+
+    env.decide(entry.blocked, "always");
+    await settle(h);
+    assert.equal(bodies.length, 1);
+    const retries = function () {
+        return h.toasts.filter(function (t) { return t.kind === "show" && t.spec.actions && t.spec.actions.length > 0; });
+    };
+    const toastAlways = retries()[retries().length - 1];
+    assert.ok(toastAlways, "the ambiguous still request offers a retry");
+
+    env.decide(entry.blocked, "reject");
+    await settle(h);
+    assert.equal(bodies.length, 2);
+    assert.deepEqual(bodies[1], { decision: "reject" });
+    assert.ok(entryFor(sectionsOf(h), "p_stale_toast"), "the still-pending request remains after the ambiguous deny");
+    // The old toast token belongs to the first attempt and no longer matches the newer deny.
+    toastAlways.spec.actions[0].run();
+    await settle(h);
+    assert.equal(bodies.length, 2, "the old Always allow retry action is inert");
+});
+
+test("an ambiguous retry toast sends the latest captured decision, never an older Always allow", async function () {
+    const root = localSession("root_toast_latest", { status: "idle" });
+    const permissions = [permissionItem("p_toast_latest", "root_toast_latest")];
+    const bodies = [];
+    const base = liveRespond([root], { permissions: permissions });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: function (method, path, body) {
+            if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+                return { ok: true, status: 200, json: { data: permissions } };
+            }
+            if (method === "POST") {
+                bodies.push(body);
+                return { ok: false, status: 500, json: null };
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    const env = envOf(h);
+    const entry = entryFor(env.sections, "p_toast_latest");
+    assert.ok(entry);
+
+    env.decide(entry.blocked, "always");
+    await settle(h);
+    const retries = function () {
+        return h.toasts.filter(function (t) { return t.kind === "show" && t.spec.actions && t.spec.actions.length > 0; });
+    };
+    const first = retries()[retries().length - 1];
+    assert.ok(first);
+
+    env.decide(entry.blocked, "reject");
+    await settle(h);
+    assert.equal(bodies.length, 2);
+    assert.deepEqual(bodies[1], { decision: "reject" });
+    const second = retries()[retries().length - 1];
+    assert.ok(second && second !== first);
+
+    first.spec.actions[0].run();
+    await settle(h);
+    assert.equal(bodies.length, 2, "an older retry action is invalidated by the newer attempt");
+
+    second.spec.actions[0].run();
+    await settle(h);
+    assert.equal(bodies.length, 3, "the latest retry sends once");
+    assert.deepEqual(bodies[2], { decision: "reject" }, "the retry carries the latest captured decision");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Final review regressions: detail-only ancestry through publication, events and failed reads
+
+function detailOnlyRootPage() {
+    return {
+        id: "droot",
+        parentID: null,
+        time: { created: NOW - 300000, updated: NOW - 100000 },
+        location: { directory: "/work/alpha" },
+    };
+}
+
+function detailOnlySingles() {
+    return {
+        dleaf: {
+            ok: true,
+            status: 200,
+            json: { data: { id: "dleaf", parentID: "dmid", time: { created: NOW - 220000, updated: NOW - 60000 }, location: { directory: "/work/alpha" } } },
+        },
+        dmid: {
+            ok: true,
+            status: 200,
+            json: { data: { id: "dmid", parentID: "droot", time: { created: NOW - 250000, updated: NOW - 90000 }, location: { directory: "/work/alpha" } } },
+        },
+    };
+}
+
+test("detail-only ancestry survives publication, archive, deferred read and refresh; stale leaf callbacks never POST", async function () {
+    const root = localSession("droot", { status: "idle" });
+    const permissions = [permissionItem("perm_dleaf", "dleaf")];
+    const posts = [];
+    let holdLive = false;
+    let held = null;
+    const base = liveRespond([detailOnlyRootPage()], {
+        permissions: permissions,
+        single: detailOnlySingles(),
+        request: function (method, path, body) {
+            if (method === "POST") {
+                posts.push({ path: path, body: body });
+                return { ok: true, status: 204, json: null };
+            }
+            return { ok: false, status: 500, json: null };
+        },
+    });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: function (method, path, body) {
+            if (holdLive && held == null && method === "GET" && path.indexOf("local:/api/session?") === 0) {
+                held = deferred();
+                return held.promise;
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    const entry = entryFor(sec, "perm_dleaf");
+    assert.ok(entry);
+    assert.equal(entry.session.id, "droot");
+
+    holdLive = true;
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "dmid" } });
+    sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, [], "archiving the detail-only intermediate removes the live action at once");
+    let pending = archivedPendingOf(sec);
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].session.id, "dleaf");
+    assert.equal(pending[0].blocked.id, "perm_dleaf");
+    let env = envOf(h);
+    env.decide(entry.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "a stale leaf callback after archive is rejected with zero POSTs");
+    assert.ok(held, "the follow-up read is deferred");
+
+    held.resolve({ ok: true, status: 200, json: { data: [detailOnlyRootPage()] } });
+    await settle(h);
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, [], "the deferred stale read does not resurrect the action");
+    pending = archivedPendingOf(sec);
+    assert.equal(pending.length, 1, "the descendant stays archived navigation-only after the deferred read");
+    assert.equal(pending[0].session.id, "dleaf");
+    env = envOf(h);
+    env.decide(entry.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "the stale callback still never POSTs after the deferred read");
+
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "droot" } });
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, [], "a refresh still keeps the archived detail-only descendant out of live needs");
+    assert.equal(archivedPendingOf(sec).length, 1);
+    env = envOf(h);
+    env.decide(entry.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "the stale callback never POSTs after refresh");
+});
+
+test("deleting a detail-only intermediate drops its published descendant and rejects stale callbacks across deferred read and refresh", async function () {
+    const root = localSession("droot", { status: "idle" });
+    const permissions = [permissionItem("perm_dleaf", "dleaf")];
+    const posts = [];
+    let holdLive = false;
+    let held = null;
+    const base = liveRespond([detailOnlyRootPage()], {
+        permissions: permissions,
+        single: detailOnlySingles(),
+        request: function (method, path, body) {
+            if (method === "POST") {
+                posts.push({ path: path, body: body });
+                return { ok: true, status: 204, json: null };
+            }
+            return { ok: false, status: 500, json: null };
+        },
+    });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: function (method, path, body) {
+            if (holdLive && held == null && method === "GET" && path.indexOf("local:/api/session?") === 0) {
+                held = deferred();
+                return held.promise;
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    const entry = entryFor(sec, "perm_dleaf");
+    assert.ok(entry);
+    assert.equal(entry.session.id, "droot");
+
+    holdLive = true;
+    fire(h, "session.deleted", { type: "session.deleted", serverId: "local", data: { sessionID: "dmid" } });
+    sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, [], "deleting the detail-only intermediate removes the live action at once");
+    assert.deepEqual(archivedPendingOf(sec), [], "deletion never becomes archived navigation");
+    let env = envOf(h);
+    env.decide(entry.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "a stale leaf callback after deletion is rejected with zero POSTs");
+    assert.ok(held, "the follow-up read is deferred");
+
+    held.resolve({ ok: true, status: 200, json: { data: [detailOnlyRootPage()] } });
+    await settle(h);
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, [], "the deferred read cannot resurrect the deleted leaf action");
+    assert.deepEqual(archivedPendingOf(sec), []);
+    env = envOf(h);
+    env.decide(entry.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "the stale callback still never POSTs after the deferred read");
+
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "droot" } });
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, [], "refresh keeps the deleted descendant gone");
+    assert.deepEqual(archivedPendingOf(sec), []);
+    env = envOf(h);
+    env.decide(entry.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "the stale callback never POSTs after refresh");
+});
+
+test("detail-only ancestry is retained through failed reads, archive and unarchive; cached authorization never returns", async function () {
+    const root = localSession("droot", { status: "idle" });
+    const permissions = [permissionItem("perm_dleaf", "dleaf")];
+    const posts = [];
+    let fail = false;
+    let heldPerm = null;
+    let permAsked = false;
+    const base = liveRespond([detailOnlyRootPage()], {
+        permissions: permissions,
+        single: detailOnlySingles(),
+        request: function (method, path, body) {
+            if (method === "POST") {
+                posts.push({ path: path, body: body });
+                return { ok: true, status: 204, json: null };
+            }
+            return { ok: false, status: 500, json: null };
+        },
+    });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: function (method, path, body) {
+            if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+                if (heldPerm != null) {
+                    const held = heldPerm;
+                    heldPerm = null;
+                    permAsked = true;
+                    return held.promise;
+                }
+                if (fail) {
+                    return { ok: false, status: 500, json: null };
+                }
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    const entry = entryFor(sec, "perm_dleaf");
+    assert.ok(entry);
+    const oldBlocked = entry.blocked;
+
+    fail = true;
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "droot" } });
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.equal(envOf(h).partial, true, "failed directory read keeps coverage partial");
+    assert.equal(entryFor(sec, "perm_dleaf"), null, "a failed directory read strips the old live action");
+    const row = sec.needs.find(function (e) { return e.session.id === "dleaf"; });
+    assert.ok(row, "the retained descendant stays navigation-only");
+    assert.equal(row.blocked, null);
+    assert.equal(row.session.directory, "/work/alpha");
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "dmid" } });
+    sec = sectionsOf(h);
+    assert.deepEqual(sec.needs, [], "the retained detail-only descendant still matches its intermediate");
+    const pending = archivedPendingOf(sec);
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].session.id, "dleaf");
+    assert.equal(pending[0].blocked.id, "perm_dleaf");
+    const env = envOf(h);
+    env.decide(entry.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "the old callback never POSTs after archive");
+
+    // Unarchive the last archived link while its permission read is deferred: the cached
+    // authorization must not return; the row stays safe navigation only.
+    const held = deferred();
+    heldPerm = held;
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "dmid" } });
+    sec = sectionsOf(h);
+    assert.deepEqual(archivedPendingOf(sec), [], "restoring the last archive link leaves the archived group at once");
+    assert.equal(entryFor(sec, "perm_dleaf"), null, "unarchive never restores cached authorization");
+    const restoredRow = sec.needs.find(function (e) { return e.session.id === "dleaf"; });
+    assert.ok(restoredRow, "the restored detail-only owner remains available for safe navigation");
+    assert.equal(restoredRow.blocked, null, "restore is navigation-only until a fresh read confirms");
+    assert.equal(restoredRow.session.directory, "/work/alpha", "detail-only directory survives restore");
+    env.decide(entry.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "the stale Always callback never POSTs after unarchive");
+    assert.equal(writes(h).length, 0, "archive and unarchive events never write");
+    assert.equal(permAsked, true, "the unarchive-triggered permission read was deferred");
+
+    held.resolve({ ok: false, status: 500, json: null });
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.equal(envOf(h).partial, true, "the failed unarchive read keeps coverage partial");
+    assert.equal(entryFor(sec, "perm_dleaf"), null, "the failed unarchive read keeps no actionable authorization");
+    const failedRow = sec.needs.find(function (e) { return e.session.id === "dleaf"; });
+    assert.ok(failedRow, "the retained cached pending stays navigation-only");
+    assert.equal(failedRow.blocked, null);
+    assert.equal(failedRow.session.directory, "/work/alpha");
+    env.decide(entry.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "the stale Always callback never POSTs after the failed read");
+
+    // Only a fresh authoritative read may confirm a new actionable control.
+    fail = false;
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "droot" } });
+    await settle(h);
+    sec = sectionsOf(h);
+    const fresh = entryFor(sec, "perm_dleaf");
+    assert.ok(fresh, "a fresh authoritative read confirms the pending request");
+    assert.equal(fresh.session.id, "droot");
+    assert.notEqual(fresh.blocked, oldBlocked, "the fresh confirmation is a new authorization instance");
+    env.decide(oldBlocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "the old callback stays stale even after a fresh same-scope confirmation");
+    env.decide(fresh.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 1, "only the new confirmed control acts");
+    assert.deepEqual(posts[0].body, { decision: "always" });
+    assert.deepEqual(patched(h), [], "no archive PATCH occurs");
+});
+
+test("a form archived, retained on a failed read, then unarchived stays navigation-only and rejects stale submits", async function () {
+    const root = localSession("froot", { status: "idle" });
+    const child = localSession("fchild", { parentId: "froot", status: "idle" });
+    const forms = [formItem("form_rearm", "fchild")];
+    const posts = [];
+    let fail = false;
+    const base = liveRespond([root, child], {
+        forms: forms,
+        request: function (method, path, body) {
+            if (method === "POST") {
+                posts.push({ path: path, body: body });
+                return { ok: true, status: 204, json: null };
+            }
+            return { ok: false, status: 500, json: null };
+        },
+    });
+    const h = await booted({
+        sessions: [root, child],
+        position: "header",
+        respond: function (method, path, body) {
+            if (fail && method === "GET" && path.indexOf("local:/api/form") === 0) {
+                return { ok: false, status: 500, json: null };
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    let env = envOf(h);
+    const oldEntry = entryFor(env.sections, "form_rearm");
+    assert.ok(oldEntry);
+    const oldBlocked = oldEntry.blocked;
+    env.draft(oldBlocked).typed.q = "old draft";
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "fchild" } });
+    env = envOf(h);
+    assert.ok(pendingFor(env.sections, "form_rearm"), "the archived form is navigation-only");
+    assert.equal(entryFor(env.sections, "form_rearm"), null);
+
+    fail = true;
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "fchild" } });
+    await settle(h);
+    env = envOf(h);
+    assert.equal(env.partial, true, "the failed form read keeps coverage partial");
+    assert.ok(pendingFor(env.sections, "form_rearm"), "the failed read retains the archived form navigation-only");
+
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "fchild" } });
+    env = envOf(h);
+    assert.deepEqual(archivedPendingOf(env.sections), []);
+    assert.equal(entryFor(env.sections, "form_rearm"), null, "unarchive never restores cached form authorization");
+    const nav = env.sections.needs.find(function (e) { return e.session.id === "fchild"; });
+    assert.ok(nav, "the restored form owner remains available for navigation");
+    assert.equal(nav.blocked, null);
+    env.submit(oldBlocked);
+    await settle(h);
+    assert.equal(posts.length, 0, "a stale form submit never POSTs after unarchive");
+    assert.equal(writes(h).length, 0, "archive and unarchive events never write");
+
+    fail = false;
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "fchild" } });
+    await settle(h);
+    env = envOf(h);
+    const fresh = entryFor(env.sections, "form_rearm");
+    assert.ok(fresh, "a fresh authoritative read confirms the form");
+    assert.notEqual(fresh.blocked, oldBlocked);
+    env.submit(oldBlocked);
+    await settle(h);
+    assert.equal(posts.length, 0, "the old form control stays stale after a fresh confirmation");
+    env.submit(fresh.blocked);
+    await settle(h);
+    assert.equal(posts.length, 1, "only the new confirmed form control submits");
+    assert.equal(posts[0].path, "local:/api/session/fchild/form/form_rearm/reply");
+    assert.deepEqual(posts[0].body, { answer: { q: "old draft" } });
+});
+
+test("a pre-restore in-flight read cannot publish actionable pending across multiple ancestors", async function () {
+    const root = localSession("fence_root", { status: "idle" });
+    const mid = localSession("fence_mid", { parentId: "fence_root", status: "idle" });
+    const leaf = localSession("fence_leaf", { parentId: "fence_mid", status: "idle" });
+    const permissions = [permissionItem("p_fence", "fence_leaf")];
+    const posts = [];
+    let heldPage = null;
+    let asked = 0;
+    const base = liveRespond([root, mid, leaf], {
+        permissions: permissions,
+        request: function (method, path, body) {
+            if (method === "POST") {
+                posts.push({ path: path, body: body });
+                return { ok: true, status: 204, json: null };
+            }
+            return { ok: false, status: 500, json: null };
+        },
+    });
+    const h = await booted({
+        sessions: [root, mid, leaf],
+        position: "header",
+        respond: function (method, path, body) {
+            if (heldPage != null && method === "GET" && path.indexOf("local:/api/session?") === 0) {
+                const held = heldPage;
+                heldPage = null;
+                asked += 1;
+                return held.promise;
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    const oldEntry = entryFor(sec, "p_fence");
+    assert.ok(oldEntry);
+    const oldBlocked = oldEntry.blocked;
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "fence_mid" } });
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "fence_leaf" } });
+    sec = sectionsOf(h);
+    assert.ok(pendingFor(sec, "p_fence"));
+    assert.equal(entryFor(sec, "p_fence"), null);
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "fence_leaf" } });
+    sec = sectionsOf(h);
+    assert.ok(pendingFor(sec, "p_fence"), "one restored archived ancestor keeps the row archived while another remains");
+    assert.equal(entryFor(sec, "p_fence"), null);
+
+    const first = deferred();
+    heldPage = first;
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "fence_leaf" } });
+    await tick();
+    assert.equal(asked, 1, "the pre-restore read is in flight at the active page");
+    const second = deferred();
+    heldPage = second;
+
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "fence_mid" } });
+    sec = sectionsOf(h);
+    assert.deepEqual(archivedPendingOf(sec), [], "restoring the last archived ancestor leaves the archived group at once");
+    assert.equal(entryFor(sec, "p_fence"), null, "restore is navigation-only before any fresh read");
+    const nav = sec.needs.find(function (e) { return e.session.id === "fence_leaf"; });
+    assert.ok(nav, "the restored owner stays available for navigation");
+    assert.equal(nav.blocked, null);
+
+    first.resolve({ ok: true, status: 200, json: { data: [root, mid, leaf] } });
+    await settle(h);
+    assert.equal(asked, 2, "the follow-up read started after the restore was fenced");
+    sec = sectionsOf(h);
+    assert.equal(envOf(h).partial, true, "a fenced read keeps coverage partial");
+    assert.equal(entryFor(sec, "p_fence"), null, "the pre-restore in-flight read cannot publish actionable pending");
+    assert.ok(sec.needs.find(function (e) { return e.session.id === "fence_leaf" && e.blocked === null; }), "the fenced candidate stays navigation-only");
+    let env = envOf(h);
+    env.decide(oldBlocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "the stale callback never POSTs against the fenced snapshot");
+
+    second.resolve({ ok: true, status: 200, json: { data: [root, mid, leaf] } });
+    await settle(h);
+    sec = sectionsOf(h);
+    const fresh = entryFor(sec, "p_fence");
+    assert.ok(fresh, "a read begun after the restore confirms the pending request");
+    assert.equal(fresh.session.id, "fence_root");
+    assert.notEqual(fresh.blocked, oldBlocked);
+    env = envOf(h);
+    env.decide(oldBlocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "the old callback stays stale after fresh confirmation");
+    env.decide(fresh.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 1, "only the new confirmed control acts");
+    assert.deepEqual(posts[0].body, { decision: "always" });
+});
+
+test("a confirmed History restore is navigation-only until a fresh read and rejects stale callbacks", async function () {
+    const root = localSession("hroot", { status: "idle" });
+    const child = localSession("hchild", { parentId: "hroot", status: "idle" });
+    const permissions = [permissionItem("p_hist_restore", "hchild")];
+    const posts = [];
+    const h = await booted({
+        sessions: [root, child],
+        position: "header",
+        respond: liveRespond([root, child], {
+            permissions: permissions,
+            request: function (method, path, body) {
+                if (method === "POST") {
+                    posts.push({ path: path, body: body });
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        }),
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    const oldEntry = entryFor(sec, "p_hist_restore");
+    assert.ok(oldEntry);
+    const oldBlocked = oldEntry.blocked;
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "hchild" } });
+    sec = sectionsOf(h);
+    assert.ok(pendingFor(sec, "p_hist_restore"));
+    assert.equal(typeof recorded.restore, "function", "the History restore callback was registered");
+
+    recorded.restore("hchild");
+    sec = sectionsOf(h);
+    assert.deepEqual(archivedPendingOf(sec), [], "History restore leaves the archived group at once");
+    assert.equal(entryFor(sec, "p_hist_restore"), null, "History restore is navigation-only until fresh confirmation");
+    const nav = sec.needs.find(function (e) { return e.session.id === "hchild"; });
+    assert.ok(nav);
+    assert.equal(nav.blocked, null);
+    let env = envOf(h);
+    env.decide(oldBlocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "the stale callback never POSTs after History restore");
+    assert.deepEqual(patched(h), [], "History restore navigation never sends an archive PATCH");
+
+    sec = sectionsOf(h);
+    const fresh = entryFor(sec, "p_hist_restore");
+    assert.ok(fresh, "a fresh read confirms the pending request after History restore");
+    assert.notEqual(fresh.blocked, oldBlocked);
+    env = envOf(h);
+    env.decide(oldBlocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 0, "the old callback stays stale after fresh confirmation");
+    env.decide(fresh.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 1, "only the new confirmed control acts");
+});
+
+test("retained cached unknown pending stays navigation-only through archive, unarchive and failed reads", async function () {
+    const root = localSession("uroot", { status: "idle" });
+    const owner = localSession("uowner", { parentId: "uroot", status: "idle" });
+    const permissions = [permissionItem("p_unknown_retain", "uowner")];
+    const posts = [];
+    let failPerm = false;
+    let ownerDetail = { ok: false, status: 503, json: null };
+    const h = await booted({
+        sessions: [root, owner],
+        position: "header",
+        respond: function (method, path, body) {
+            if (method === "GET" && path.indexOf("local:/api/session?") === 0) {
+                return { ok: true, status: 200, json: { data: [root] } };
+            }
+            if (method === "GET" && /^local:\/api\/session\/[^?]+$/.test(path)) {
+                const id = decodeURIComponent(path.slice("local:/api/session/".length));
+                if (id === "uowner") {
+                    return ownerDetail;
+                }
+                return { ok: false, status: 404, json: null };
+            }
+            if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+                if (failPerm) {
+                    return { ok: false, status: 500, json: null };
+                }
+                return { ok: true, status: 200, json: { data: permissions } };
+            }
+            if (method === "GET" && path.indexOf("local:/api/form") === 0) {
+                return { ok: true, status: 200, json: { data: [] } };
+            }
+            if (method === "POST") {
+                posts.push({ path: path, body: body });
+                return { ok: true, status: 204, json: null };
+            }
+            return { ok: false, status: 500, json: null };
+        },
+    });
+    await settle(h);
+    let sec = sectionsOf(h);
+    assert.equal(entryFor(sec, "p_unknown_retain"), null);
+    const unknownRow = sec.needs.find(function (e) { return e.session.id === "uowner"; });
+    assert.ok(unknownRow, "unknown visibility keeps a safe navigation row");
+    assert.equal(unknownRow.blocked, null);
+    assert.deepEqual(archivedPendingOf(sec), []);
+
+    failPerm = true;
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "uowner" } });
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.equal(envOf(h).partial, true, "the failed permission read keeps coverage partial");
+    assert.equal(entryFor(sec, "p_unknown_retain"), null);
+    assert.ok(sec.needs.find(function (e) { return e.session.id === "uowner" && e.blocked === null; }), "the retained cached unknown stays navigation-only");
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "uowner" } });
+    sec = sectionsOf(h);
+    assert.ok(pendingFor(sec, "p_unknown_retain"), "the cached unknown moves to archived navigation-only");
+    assert.equal(entryFor(sec, "p_unknown_retain"), null);
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "uowner" } });
+    sec = sectionsOf(h);
+    assert.deepEqual(archivedPendingOf(sec), []);
+    assert.equal(entryFor(sec, "p_unknown_retain"), null, "unarchive never turns cached unknown into an action");
+    const nav = sec.needs.find(function (e) { return e.session.id === "uowner"; });
+    assert.ok(nav, "the restored unknown owner remains available for navigation");
+    assert.equal(nav.blocked, null);
+    await settle(h);
+    sec = sectionsOf(h);
+    assert.equal(entryFor(sec, "p_unknown_retain"), null, "the failed unarchive read keeps no actionable authorization");
+    assert.ok(sec.needs.find(function (e) { return e.session.id === "uowner" && e.blocked === null; }));
+
+    failPerm = false;
+    ownerDetail = {
+        ok: true,
+        status: 200,
+        json: { data: { id: "uowner", parentID: "uroot", time: { created: NOW - 200000, updated: NOW - 100000 }, location: { directory: "/work/alpha" } } },
+    };
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "uowner" } });
+    await settle(h);
+    sec = sectionsOf(h);
+    const fresh = entryFor(sec, "p_unknown_retain");
+    assert.ok(fresh, "a fresh read confirms the retained request");
+    assert.equal(fresh.session.id, "uroot");
+    assert.deepEqual(writes(h), [], "no write occurred before the fresh confirmation");
+    const env = envOf(h);
+    env.decide(fresh.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 1, "the fresh confirmed control acts once");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Final review regressions: typed canonical permission scope identity and unambiguous display
+
+test("joined display scope cannot conflate resources, save and typed or delimiter arguments", async function () {
+    const cases = [
+        {
+            name: "resources ['a, b'] vs ['a','b']",
+            before: { resources: ["a, b"], save: ["/work/alpha/notes.txt"] },
+            after: { resources: ["a", "b"], save: ["/work/alpha/notes.txt"] },
+        },
+        {
+            name: "save [] vs ['none']",
+            before: { resources: ["/work/alpha/notes.txt"], save: [] },
+            after: { resources: ["/work/alpha/notes.txt"], save: ["none"] },
+        },
+        {
+            name: "save ['project, *'] vs ['project','*']",
+            before: { resources: ["/work/alpha/notes.txt"], save: ["project, *"] },
+            after: { resources: ["/work/alpha/notes.txt"], save: ["project", "*"] },
+        },
+        {
+            name: "boolean vs string argument",
+            before: { metadata: { input: { flag: true } } },
+            after: { metadata: { input: { flag: "true" } } },
+        },
+        {
+            name: "number vs string argument",
+            before: { metadata: { input: { count: 1 } } },
+            after: { metadata: { input: { count: "1" } } },
+        },
+        {
+            name: "argument delimiter collision",
+            before: { metadata: { input: { a: "b: c" } } },
+            after: { metadata: { input: { "a: b": "c" } } },
+        },
+    ];
+    for (let i = 0; i < cases.length; i++) {
+        const c = cases[i];
+        const root = localSession("root_canon_" + i, { status: "idle" });
+        const id = "p_canon_" + i;
+        const permissions = [permissionItem(id, root.id, c.before)];
+        const posts = [];
+        const base = liveRespond([root], {
+            permissions: permissions,
+            request: function (method, path, body) {
+                if (method === "POST") {
+                    posts.push({ path: path, body: body });
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        });
+        const h = await booted({ sessions: [root], position: "header", respond: base });
+        await settle(h);
+        let env = envOf(h);
+        const oldEntry = entryFor(env.sections, id);
+        assert.ok(oldEntry, c.name + ": before entry renders");
+        assert.equal(oldEntry.blocked.reviewOnly, false, c.name + ": canonical scope is actionable");
+        const oldDisplay = JSON.stringify({ text: oldEntry.blocked.text, input: oldEntry.blocked.input });
+
+        permissions.splice(0, 1, permissionItem(id, root.id, c.after));
+        fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: root.id } });
+        await settle(h);
+        env = envOf(h);
+        const newEntry = entryFor(env.sections, id);
+        assert.ok(newEntry, c.name + ": refreshed entry renders");
+        assert.notEqual(newEntry.blocked.scopeKey, oldEntry.blocked.scopeKey, c.name + ": canonical scope differs");
+        const newDisplay = JSON.stringify({ text: newEntry.blocked.text, input: newEntry.blocked.input });
+        assert.notEqual(newDisplay, oldDisplay, c.name + ": display is unambiguous");
+
+        env.decide(oldEntry.blocked, "always");
+        await settle(h);
+        assert.equal(posts.length, 0, c.name + ": stale Always callback sends zero POSTs");
+
+        env.decide(newEntry.blocked, "always");
+        await settle(h);
+        assert.equal(posts.length, 1, c.name + ": the current Always decision POSTs once");
+        assert.deepEqual(posts[0].body, { decision: "always" });
+    }
+});
+
+test("a canonical scope change rejects an old ambiguous retry action with zero POSTs", async function () {
+    const root = localSession("root_retry_scope", { status: "idle" });
+    const id = "p_retry_scope";
+    const permissions = [permissionItem(id, root.id, { metadata: { input: { flag: true } } })];
+    const posts = [];
+    const base = liveRespond([root], {
+        permissions: permissions,
+        request: function (method, path, body) {
+            if (method === "POST") {
+                posts.push({ path: path, body: body });
+                return { ok: false, status: 500, json: null };
+            }
+            return { ok: false, status: 500, json: null };
+        },
+    });
+    const h = await booted({ sessions: [root], position: "header", respond: base });
+    await settle(h);
+    let env = envOf(h);
+    const entry = entryFor(env.sections, id);
+    assert.ok(entry);
+
+    env.decide(entry.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 1, "the ambiguous attempt POSTs once");
+    const retries = h.toasts.filter(function (t) {
+        return t.kind === "show" && t.spec.actions && t.spec.actions.length > 0;
+    });
+    const retry = retries[retries.length - 1];
+    assert.ok(retry, "the still-current readback offers a retry action");
+
+    permissions.splice(0, 1, permissionItem(id, root.id, { metadata: { input: { flag: "true" } } }));
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: root.id } });
+    await settle(h);
+    env = envOf(h);
+    const changed = entryFor(env.sections, id);
+    assert.ok(changed);
+    assert.notEqual(changed.blocked.scopeKey, entry.blocked.scopeKey);
+
+    retry.spec.actions[0].run();
+    await settle(h);
+    assert.equal(posts.length, 1, "the captured Always retry cannot POST against the changed canonical scope");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Dedicated authorization cycle 1: restore revokes live claims; ambiguity survives stale toasts
+
+test("unarchive events without a preceding archive revoke live permission and form claims, owner and ancestor, across a deferred failed active page", async function () {
+    const cases = [
+        { name: "permission owner", kind: "permission", restoreId: "rleaf" },
+        { name: "permission ancestor", kind: "permission", restoreId: "rmid" },
+        { name: "form owner", kind: "form", restoreId: "rleaf" },
+        { name: "form ancestor", kind: "form", restoreId: "rmid" },
+    ];
+    for (const c of cases) {
+        const root = localSession("rroot", { status: "idle" });
+        const mid = localSession("rmid", { parentId: "rroot", status: "idle" });
+        const leaf = localSession("rleaf", { parentId: "rmid", status: "idle" });
+        const posts = [];
+        let heldPage = null;
+        let asked = 0;
+        const over = {
+            request: function (method, path, body) {
+                if (method === "POST") {
+                    posts.push({ path: path, body: body });
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        };
+        if (c.kind === "permission") {
+            over.permissions = [permissionItem("p_revoke_live", "rleaf")];
+        } else {
+            over.forms = [formItem("f_revoke_live", "rleaf")];
+        }
+        const base = liveRespond([root, mid, leaf], over);
+        const h = await booted({
+            sessions: [root, mid, leaf],
+            position: "header",
+            respond: function (method, path, body) {
+                if (heldPage != null && method === "GET" && path.indexOf("local:/api/session?") === 0) {
+                    const held = heldPage;
+                    heldPage = null;
+                    asked += 1;
+                    return held.promise;
+                }
+                return base(method, path, body);
+            },
+        });
+        await settle(h);
+        let env = envOf(h);
+        const requestId = c.kind === "permission" ? "p_revoke_live" : "f_revoke_live";
+        const oldEntry = entryFor(env.sections, requestId);
+        assert.ok(oldEntry, c.name + ": initial pending renders");
+        const oldBlocked = oldEntry.blocked;
+        if (c.kind === "form") {
+            env.draft(oldBlocked).typed.q = "why";
+        }
+        const staleAction = function () {
+            env = envOf(h);
+            if (c.kind === "permission") {
+                env.decide(oldBlocked, "always");
+            } else {
+                env.submit(oldBlocked);
+            }
+        };
+        const freshAction = function (fresh) {
+            env = envOf(h);
+            if (c.kind === "permission") {
+                env.decide(fresh.blocked, "always");
+            } else {
+                env.submit(fresh.blocked);
+            }
+        };
+
+        const held = deferred();
+        heldPage = held;
+        fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: c.restoreId } });
+        let sec = sectionsOf(h);
+        assert.equal(entryFor(sec, requestId), null, c.name + ": unarchive revokes the live claim without a preceding archive");
+        const nav = sec.needs.find(function (e) { return e.session.id === "rleaf"; });
+        assert.ok(nav, c.name + ": the revoked owner remains available for navigation");
+        assert.equal(nav.blocked, null, c.name + ": revocation is navigation-only");
+        assert.equal(nav.session.directory, "/work/alpha");
+        staleAction();
+        await settle(h);
+        assert.equal(asked, 1, c.name + ": the restore-triggered active page read was deferred");
+        assert.equal(posts.length, 0, c.name + ": stale callback never POSTs while the active page is deferred");
+        assert.deepEqual(writes(h), [], c.name + ": restore event never writes");
+
+        held.resolve({ ok: false, status: 500, json: null });
+        await settle(h);
+        sec = sectionsOf(h);
+        assert.equal(envOf(h).partial, true, c.name + ": failed active page keeps coverage partial");
+        assert.equal(entryFor(sec, requestId), null, c.name + ": failed active page keeps the revoked claim navigation-only");
+        const failedNav = sec.needs.find(function (e) { return e.session.id === "rleaf"; });
+        assert.ok(failedNav, c.name + ": failed active page retains safe navigation");
+        assert.equal(failedNav.blocked, null);
+        staleAction();
+        await settle(h);
+        assert.equal(posts.length, 0, c.name + ": stale callback never POSTs after the failed active page");
+        assert.deepEqual(writes(h), [], c.name + ": no write before fresh confirmation");
+
+        fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "rleaf" } });
+        await settle(h);
+        sec = sectionsOf(h);
+        const fresh = entryFor(sec, requestId);
+        assert.ok(fresh, c.name + ": a fresh authoritative read confirms the pending request");
+        assert.notEqual(fresh.blocked, oldBlocked, c.name + ": fresh confirmation is a new authorization instance");
+        staleAction();
+        await settle(h);
+        assert.equal(posts.length, 0, c.name + ": stale callback stays rejected after fresh confirmation");
+        freshAction(fresh);
+        await settle(h);
+        assert.equal(posts.length, 1, c.name + ": only the new confirmed control acts");
+        assert.deepEqual(patched(h), [], c.name + ": no archive PATCH occurs");
+    }
+});
+
+test("History restores without a preceding archive revoke live permission and form claims, owner and ancestor, across a deferred failed active page", async function () {
+    const cases = [
+        { name: "permission owner", kind: "permission", restoreId: "rleaf" },
+        { name: "permission ancestor", kind: "permission", restoreId: "rmid" },
+        { name: "form owner", kind: "form", restoreId: "rleaf" },
+        { name: "form ancestor", kind: "form", restoreId: "rmid" },
+    ];
+    for (const c of cases) {
+        const root = localSession("rroot", { status: "idle" });
+        const mid = localSession("rmid", { parentId: "rroot", status: "idle" });
+        const leaf = localSession("rleaf", { parentId: "rmid", status: "idle" });
+        const posts = [];
+        let heldPage = null;
+        let asked = 0;
+        const over = {
+            request: function (method, path, body) {
+                if (method === "POST") {
+                    posts.push({ path: path, body: body });
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        };
+        if (c.kind === "permission") {
+            over.permissions = [permissionItem("p_revoke_hist", "rleaf")];
+        } else {
+            over.forms = [formItem("f_revoke_hist", "rleaf")];
+        }
+        const base = liveRespond([root, mid, leaf], over);
+        const h = await booted({
+            sessions: [root, mid, leaf],
+            position: "header",
+            respond: function (method, path, body) {
+                if (heldPage != null && method === "GET" && path.indexOf("local:/api/session?") === 0) {
+                    const held = heldPage;
+                    heldPage = null;
+                    asked += 1;
+                    return held.promise;
+                }
+                return base(method, path, body);
+            },
+        });
+        await settle(h);
+        let env = envOf(h);
+        const requestId = c.kind === "permission" ? "p_revoke_hist" : "f_revoke_hist";
+        const oldEntry = entryFor(env.sections, requestId);
+        assert.ok(oldEntry, c.name + ": initial pending renders");
+        const oldBlocked = oldEntry.blocked;
+        if (c.kind === "form") {
+            env.draft(oldBlocked).typed.q = "why";
+        }
+        const staleAction = function () {
+            env = envOf(h);
+            if (c.kind === "permission") {
+                env.decide(oldBlocked, "always");
+            } else {
+                env.submit(oldBlocked);
+            }
+        };
+        const freshAction = function (fresh) {
+            env = envOf(h);
+            if (c.kind === "permission") {
+                env.decide(fresh.blocked, "always");
+            } else {
+                env.submit(fresh.blocked);
+            }
+        };
+
+        assert.equal(typeof recorded.restore, "function", c.name + ": History restore callback is registered");
+        const held = deferred();
+        heldPage = held;
+        recorded.restore(c.restoreId);
+        let sec = sectionsOf(h);
+        assert.equal(entryFor(sec, requestId), null, c.name + ": History restore revokes the live claim without a preceding archive");
+        const nav = sec.needs.find(function (e) { return e.session.id === "rleaf"; });
+        assert.ok(nav, c.name + ": the revoked owner remains available for navigation");
+        assert.equal(nav.blocked, null, c.name + ": revocation is navigation-only");
+        assert.equal(nav.session.directory, "/work/alpha");
+        staleAction();
+        await settle(h);
+        assert.equal(asked, 1, c.name + ": the History restore active page read was deferred");
+        assert.equal(posts.length, 0, c.name + ": stale callback never POSTs while the active page is deferred");
+        assert.deepEqual(writes(h), [], c.name + ": History restore navigation never writes");
+
+        held.resolve({ ok: false, status: 500, json: null });
+        await settle(h);
+        sec = sectionsOf(h);
+        assert.equal(envOf(h).partial, true, c.name + ": failed active page keeps coverage partial");
+        assert.equal(entryFor(sec, requestId), null, c.name + ": failed active page keeps the revoked claim navigation-only");
+        const failedNav = sec.needs.find(function (e) { return e.session.id === "rleaf"; });
+        assert.ok(failedNav, c.name + ": failed active page retains safe navigation");
+        assert.equal(failedNav.blocked, null);
+        staleAction();
+        await settle(h);
+        assert.equal(posts.length, 0, c.name + ": stale callback never POSTs after the failed active page");
+        assert.deepEqual(writes(h), [], c.name + ": no write before fresh confirmation");
+
+        fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "rleaf" } });
+        await settle(h);
+        sec = sectionsOf(h);
+        const fresh = entryFor(sec, requestId);
+        assert.ok(fresh, c.name + ": a fresh authoritative read confirms the pending request");
+        assert.notEqual(fresh.blocked, oldBlocked, c.name + ": fresh confirmation is a new authorization instance");
+        staleAction();
+        await settle(h);
+        assert.equal(posts.length, 0, c.name + ": stale callback stays rejected after fresh confirmation");
+        freshAction(fresh);
+        await settle(h);
+        assert.equal(posts.length, 1, c.name + ": only the new confirmed control acts");
+        assert.deepEqual(patched(h), [], c.name + ": no archive PATCH occurs");
+    }
+});
+
+test("ordinary same-scope refresh preserves the authorization token while unresolved ambiguity stays gated through failed readbacks", async function () {
+    const root = localSession("amb_ref_root", { status: "idle" });
+    const permissions = [permissionItem("p_amb_refresh", "amb_ref_root")];
+    const posts = [];
+    let getMode = "still";
+    let permissionGets = 0;
+    const base = liveRespond([root], { permissions: permissions });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: function (method, path, body) {
+            if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+                permissionGets += 1;
+                if (getMode === "fail") {
+                    return { ok: false, status: 500, json: null };
+                }
+                return { ok: true, status: 200, json: { data: permissions } };
+            }
+            if (method === "POST") {
+                posts.push({ path: path, body: body });
+                return { ok: false, status: 500, json: null };
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    let env = envOf(h);
+    const first = entryFor(env.sections, "p_amb_refresh");
+    assert.ok(first);
+    env.decide(first.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 1, "the ambiguous POST sends once");
+    const retries = h.toasts.filter(function (t) {
+        return t.kind === "show" && t.spec && t.spec.actions && t.spec.actions.length > 0;
+    });
+    const toast = retries[retries.length - 1];
+    assert.ok(toast, "a successful still readback offers a retry toast");
+
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "amb_ref_root" } });
+    await settle(h);
+    env = envOf(h);
+    const refreshed = entryFor(env.sections, "p_amb_refresh");
+    assert.ok(refreshed);
+    assert.notEqual(refreshed.blocked, first.blocked, "a normal read creates a fresh entry object");
+
+    getMode = "fail";
+    const getsBeforeRetry = permissionGets;
+    toast.spec.actions[0].run();
+    await settle(h);
+    assert.equal(permissionGets, getsBeforeRetry + 1, "the refreshed retry action performs its exact validation GET");
+    assert.equal(posts.length, 1, "the toast retry's failed readback never POSTs and keeps ambiguity");
+    env = envOf(h);
+    const direct = entryFor(env.sections, "p_amb_refresh");
+    assert.ok(direct);
+    env.decide(direct.blocked, "once");
+    await settle(h);
+    assert.equal(posts.length, 1, "a direct click after unresolved ambiguity still gates on a failed readback");
+
+    getMode = "still";
+    env.decide(direct.blocked, "reject");
+    await settle(h);
+    assert.equal(posts.length, 2, "successful exact validation followed by dispatch releases the old gate");
+    assert.deepEqual(posts[1].body, { decision: "reject" });
+});
+
+test("archive and restore rotate authorization and stale toasts never clear unresolved ambiguity", async function () {
+    const root = localSession("amb_arch_root", { status: "idle" });
+    const child = localSession("amb_arch_child", { parentId: "amb_arch_root", status: "idle" });
+    const permissions = [permissionItem("p_amb_arch", "amb_arch_child")];
+    const posts = [];
+    let getMode = "still";
+    const base = liveRespond([root, child], { permissions: permissions });
+    const h = await booted({
+        sessions: [root, child],
+        position: "header",
+        respond: function (method, path, body) {
+            if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+                if (getMode === "fail") {
+                    return { ok: false, status: 500, json: null };
+                }
+                return { ok: true, status: 200, json: { data: permissions } };
+            }
+            if (method === "POST") {
+                posts.push({ path: path, body: body });
+                return { ok: false, status: 500, json: null };
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    let env = envOf(h);
+    const first = entryFor(env.sections, "p_amb_arch");
+    assert.ok(first);
+    const oldBlocked = first.blocked;
+    env.decide(oldBlocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 1);
+    const retries = h.toasts.filter(function (t) {
+        return t.kind === "show" && t.spec && t.spec.actions && t.spec.actions.length > 0;
+    });
+    const toast = retries[retries.length - 1];
+    assert.ok(toast);
+
+    fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: "amb_arch_child" } });
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "amb_arch_child" } });
+    await settle(h);
+    env = envOf(h);
+    const fresh = entryFor(env.sections, "p_amb_arch");
+    assert.ok(fresh, "a fresh read after archive/restore confirms the pending request");
+    assert.notEqual(fresh.blocked, oldBlocked, "authority loss rotates the authorization instance");
+    assert.equal(fresh.session.id, "amb_arch_root");
+
+    getMode = "fail";
+    toast.spec.actions[0].run();
+    await settle(h);
+    assert.equal(posts.length, 1, "a stale toast after restore never consumes ambiguity or POSTs");
+    env.decide(oldBlocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 1, "the old pre-restore callback stays rejected");
+    env.decide(fresh.blocked, "once");
+    await settle(h);
+    assert.equal(posts.length, 1, "a direct click after restore still gates on the failed readback");
+
+    getMode = "still";
+    env.decide(fresh.blocked, "reject");
+    await settle(h);
+    assert.equal(posts.length, 2, "successful exact validation and dispatch releases the gate");
+    assert.deepEqual(posts[1].body, { decision: "reject" });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Dedicated authorization cycle 2: readback authority fencing and retained negative reads
+
+test("a gated ambiguous retry's stale empty readback is inert and cannot tombstone a freshly restored request", async function () {
+    const root = localSession("rb_gated_root", { status: "idle" });
+    const permissions = [permissionItem("p_rb_gated", "rb_gated_root")];
+    const posts = [];
+    let permissionGets = 0;
+    let heldGet = null;
+    const base = liveRespond([root], { permissions: permissions });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: function (method, path, body) {
+            if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+                permissionGets += 1;
+                if (heldGet != null) {
+                    const d = heldGet;
+                    heldGet = null;
+                    return d.promise;
+                }
+                return { ok: true, status: 200, json: { data: permissions } };
+            }
+            if (method === "POST") {
+                posts.push({ path: path, body: body });
+                return { ok: false, status: 500, json: null };
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    let env = envOf(h);
+    const first = entryFor(env.sections, "p_rb_gated");
+    assert.ok(first);
+    env.decide(first.blocked, "always");
+    await settle(h);
+    assert.equal(posts.length, 1, "the ambiguous POST sends once");
+    const retries = h.toasts.filter(function (t) {
+        return t.kind === "show" && t.spec && t.spec.actions && t.spec.actions.length > 0;
+    });
+    const toast = retries[retries.length - 1];
+    assert.ok(toast, "a still readback offers a retry action");
+
+    const held = deferred();
+    heldGet = held;
+    const getsBeforeRetry = permissionGets;
+    toast.spec.actions[0].run();
+    await tick();
+    assert.equal(permissionGets, getsBeforeRetry + 1, "the gated retry starts its validation GET");
+    assert.equal(posts.length, 1, "no POST occurs before the deferred readback answers");
+
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "rb_gated_root" } });
+    await settle(h);
+    env = envOf(h);
+    const fresh = entryFor(env.sections, "p_rb_gated");
+    assert.ok(fresh, "restore followed by a fresh read confirms the same request");
+    assert.notEqual(fresh.blocked.auth, first.blocked.auth, "restore rotates the request authorization token");
+
+    held.resolve({ ok: true, status: 200, json: { data: [] } });
+    await settle(h);
+    assert.equal(posts.length, 1, "the stale empty readback never POSTs");
+    env = envOf(h);
+    const survived = entryFor(env.sections, "p_rb_gated");
+    assert.ok(survived, "the stale readback cannot tombstone the freshly restored request");
+
+    const getsBeforeClick = permissionGets;
+    const finalGet = deferred();
+    heldGet = finalGet;
+    env.decide(survived.blocked, "reject");
+    await tick();
+    assert.ok(permissionGets > getsBeforeClick, "the unresolved ambiguity gate still requires an exact validation GET");
+    assert.equal(posts.length, 1, "no POST occurs while the exact validation GET is deferred");
+    finalGet.resolve({ ok: true, status: 200, json: { data: permissions } });
+    await settle(h);
+    assert.equal(posts.length, 2, "only after exact validation does the fresh decision dispatch");
+    assert.deepEqual(posts[1].body, { decision: "reject" });
+});
+
+test("an ambiguous POST's stale empty readback is inert and cannot tombstone a freshly restored request", async function () {
+    const root = localSession("rb_post_root", { status: "idle" });
+    const permissions = [permissionItem("p_rb_post", "rb_post_root")];
+    const posts = [];
+    let permissionGets = 0;
+    let heldGet = null;
+    const base = liveRespond([root], { permissions: permissions });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: function (method, path, body) {
+            if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+                permissionGets += 1;
+                if (heldGet != null) {
+                    const d = heldGet;
+                    heldGet = null;
+                    return d.promise;
+                }
+                return { ok: true, status: 200, json: { data: permissions } };
+            }
+            if (method === "POST") {
+                posts.push({ path: path, body: body });
+                return { ok: false, status: 500, json: null };
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    let env = envOf(h);
+    const first = entryFor(env.sections, "p_rb_post");
+    assert.ok(first);
+
+    const held = deferred();
+    heldGet = held;
+    const getsBeforeDecide = permissionGets;
+    env.decide(first.blocked, "once");
+    await tick();
+    assert.equal(posts.length, 1, "the ambiguous POST sends once");
+    assert.equal(permissionGets, getsBeforeDecide + 1, "the ambiguous outcome starts its readback GET");
+    assert.equal(heldGet, null, "the readback GET is deferred before restore");
+
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "rb_post_root" } });
+    await settle(h);
+    env = envOf(h);
+    const fresh = entryFor(env.sections, "p_rb_post");
+    assert.ok(fresh, "restore followed by a fresh read confirms the same request");
+    assert.notEqual(fresh.blocked.auth, first.blocked.auth, "restore rotates the request authorization token");
+
+    held.resolve({ ok: true, status: 200, json: { data: [] } });
+    await settle(h);
+    assert.equal(posts.length, 1, "the stale empty readback never POSTs");
+    env = envOf(h);
+    const survived = entryFor(env.sections, "p_rb_post");
+    assert.ok(survived, "the stale readback cannot tombstone the freshly restored request");
+
+    const getsBeforeClick = permissionGets;
+    const finalGet = deferred();
+    heldGet = finalGet;
+    env.decide(survived.blocked, "reject");
+    await tick();
+    assert.ok(permissionGets > getsBeforeClick, "the unresolved ambiguity gate still requires an exact validation GET");
+    assert.equal(posts.length, 1, "no POST occurs while the exact validation GET is deferred");
+    finalGet.resolve({ ok: true, status: 200, json: { data: permissions } });
+    await settle(h);
+    assert.equal(posts.length, 2, "only after exact validation does the fresh decision dispatch");
+    assert.deepEqual(posts[1].body, { decision: "reject" });
+});
+
+test("a pre-restore read's covered empty pending result cannot drop a restored navigation-only row before a failed fresh scan", async function () {
+    const root = localSession("neg_restore_root", { status: "idle" });
+    const permissions = [permissionItem("p_neg_restore", "neg_restore_root")];
+    let emptyPending = false;
+    let failPage = false;
+    let heldPage = null;
+    let pageGets = 0;
+    const base = liveRespond([root], { permissions: permissions });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: function (method, path, body) {
+            if (method === "GET" && path.indexOf("local:/api/session?") === 0) {
+                pageGets += 1;
+                if (heldPage != null) {
+                    const d = heldPage;
+                    heldPage = null;
+                    return d.promise;
+                }
+                if (failPage) {
+                    return { ok: false, status: 500, json: null };
+                }
+                return base(method, path, body);
+            }
+            if (method === "GET" && path.indexOf("local:/api/permission/request") === 0) {
+                return { ok: true, status: 200, json: { data: emptyPending ? [] : permissions } };
+            }
+            if (method === "GET" && path.indexOf("local:/api/form") === 0) {
+                return { ok: true, status: 200, json: { data: [] } };
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    assert.ok(entryFor(sectionsOf(h), "p_neg_restore"), "the live pending request renders first");
+
+    const held = deferred();
+    heldPage = held;
+    emptyPending = true;
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: "neg_restore_root" } });
+    await tick();
+    assert.equal(pageGets, 2, "the pre-restore read is in flight at the active page");
+
+    fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: "neg_restore_root" } });
+    let sec = sectionsOf(h);
+    assert.equal(entryFor(sec, "p_neg_restore"), null, "restore revokes the live claim before any fresh read");
+    const nav = sec.needs.find(function (e) { return e.session.id === "neg_restore_root"; });
+    assert.ok(nav, "the restored owner remains available for navigation");
+    assert.equal(nav.blocked, null);
+
+    failPage = true;
+    held.resolve({ ok: true, status: 200, json: { data: [root] } });
+    await settle(h);
+    await settle(h);
+    const env = envOf(h);
+    sec = env.sections;
+    assert.equal(env.partial, true, "the failed fresh scan keeps coverage partial");
+    const restoredNav = sec.needs.find(function (e) { return e.session.id === "neg_restore_root"; });
+    assert.ok(restoredNav, "the covered empty result from the pre-restore read cannot drop the restored row");
+    assert.equal(restoredNav.blocked, null, "the retained row stays navigation-only after the failed fresh scan");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Intent tests: visual focus, preserved draft and authorization are decoupled
+
+test("a held focusCard across restore and rerender never arms the preserved form draft until deliberate edit", async function () {
+    const root = localSession("root_held_focus", { status: "idle" });
+    const form = formItem("form_held_focus", "root_held_focus", {
+        title: "Held focus",
+        fields: [{ key: "reply", type: "text", title: "Reply" }],
+    });
+    const posts = [];
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: liveRespond([root], {
+            forms: [form],
+            request: function (method, path, body) {
+                if (method === "POST") {
+                    posts.push({ path: path, body: body });
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        }),
+    });
+    await settle(h);
+    h.popover.open = true;
+    let env = envOf(h);
+    const first = entryFor(env.sections, "form_held_focus");
+    assert.ok(first);
+
+    h.task.holdDelays(function (seconds) { return seconds === 0.05; });
+    env.enterCard(first);
+    assert.equal(h.task.heldDelays.length, 1, "the 50 ms focusCard callback is deferred");
+    const field = h.editors[1];
+    field.SetText("cached before restore");
+    const oldSubmitted = field.listeners.submitted.slice();
+
+    recorded.restore("root_held_focus");
+    await settle(h);
+    env = envOf(h);
+    const fresh = entryFor(env.sections, "form_held_focus");
+    assert.ok(fresh, "a fresh read confirms the form");
+    assert.notEqual(fresh.blocked.auth, first.blocked.auth, "restore rotates the form authorization");
+    assert.equal(field.Text(), "cached before restore", "the shared editor keeps the draft across rerender");
+    assert.equal(env.draft(fresh.blocked).typed.reply, "cached before restore", "the stored draft is preserved");
+    env = envOf(h);
+    assert.equal(field.Text(), "cached before restore", "a second rerender still shows only the preserved draft");
+
+    field.Blur();
+    assert.equal(field.Focused(), false, "precondition: the answer field is not focused before the stale callback");
+    h.task.releaseDelays();
+    await tick();
+    assert.equal(field.Focused(), false, "a stale released focusCard does not transfer visual focus after restore");
+
+    field.Focus();
+    assert.equal(field.Focused(), true, "the mock editor can take visual focus deliberately");
+    for (const fn of field.listeners.focus) {
+        fn(true);
+    }
+    env.keepFocus(field);
+    await settle(h);
+    assert.equal(posts.length, 0, "Focus, FocusChanged and keepFocus do not arm the preserved draft");
+
+    for (const fn of oldSubmitted) {
+        fn();
+    }
+    await settle(h);
+    assert.equal(posts.length, 0, "an old Submitted listener never submits the preserved draft");
+
+    field.SetText("deliberate after restore");
+    for (const fn of oldSubmitted) {
+        fn();
+    }
+    await settle(h);
+    assert.equal(posts.length, 0, "an old Submitted listener stays inert when replayed after a fresh edit arms the current binding");
+    for (const fn of field.listeners.submitted.slice()) {
+        fn();
+    }
+    await settle(h);
+    assert.equal(posts.length, 1, "a deliberate edit after restore submits exactly once through the current Enter");
+    assert.deepEqual(posts[0].body, { answer: { reply: "deliberate after restore" } });
+});
+
+test("preserved draft explicit current Send validates a matching fresh pending GET then posts once", async function () {
+    const root = localSession("root_draft_send", { status: "idle" });
+    const form = formItem("form_draft_send", "root_draft_send", {
+        title: "Draft send",
+        fields: [{ key: "reply", type: "text", title: "Reply" }],
+    });
+    const forms = [form];
+    const posts = [];
+    const log = [];
+    const base = liveRespond([root], { forms: forms });
+    const h = await booted({
+        sessions: [root],
+        position: "header",
+        respond: function (method, path, body) {
+            log.push({ method: method, path: path, body: body });
+            if (method === "GET" && path.indexOf("local:/api/form") === 0) {
+                return { ok: true, status: 200, json: { data: forms } };
+            }
+            if (method === "POST") {
+                posts.push({ path: path, body: body });
+                return { ok: true, status: 204, json: null };
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    h.popover.open = true;
+    let env = envOf(h);
+    const first = entryFor(env.sections, "form_draft_send");
+    assert.ok(first);
+    env.enterCard(first);
+    await tick();
+    const field = h.editors[1];
+    field.SetText("preserved draft");
+    recorded.restore("root_draft_send");
+    await settle(h);
+    env = envOf(h);
+    const fresh = entryFor(env.sections, "form_draft_send");
+    assert.ok(fresh, "a fresh read confirms the form");
+    assert.notEqual(fresh.blocked.auth, first.blocked.auth);
+    assert.equal(field.Text(), "preserved draft", "the draft is preserved across restore and rerender");
+
+    const before = log.length;
+    env.submit(fresh.blocked);
+    await settle(h);
+    const sent = log.slice(before);
+    const postAt = sent.findIndex(function (r) { return r.method === "POST"; });
+    assert.ok(postAt !== -1, "the validated send posts once");
+    const validationAt = sent.slice(0, postAt).findIndex(function (r) {
+        return r.method === "GET"
+            && r.path.indexOf("local:/api/form?location%5Bdirectory%5D=%2Fwork%2Falpha") === 0;
+    });
+    assert.ok(validationAt !== -1, "explicit Send validates a matching fresh pending GET before posting");
+    assert.equal(posts.length, 1, "exactly one POST follows the successful validation");
+    assert.equal(posts[0].path, "local:/api/session/root_draft_send/form/form_draft_send/reply");
+    assert.deepEqual(posts[0].body, { answer: { reply: "preserved draft" } });
+});
+
+test("preserved draft explicit Send refuses stale callbacks, answered, failed, changed-scope or re-archived validation with zero POSTs", async function () {
+    for (const mode of ["stale", "answered", "failed", "changed", "rearchived"]) {
+        const root = localSession("root_guard_" + mode, { status: "idle" });
+        const form = formItem("form_guard_" + mode, root.id, {
+            title: "Guard " + mode,
+            fields: [{ key: "reply", type: "text", title: "Reply" }],
+        });
+        const forms = [form];
+        const posts = [];
+        let formGets = 0;
+        let armed = false;
+        let failValidation = false;
+        let heldGet = null;
+        const base = liveRespond([root], { forms: forms });
+        const h = await booted({
+            sessions: [root],
+            position: "header",
+            respond: function (method, path, body) {
+                if (method === "GET" && path.indexOf("local:/api/form") === 0) {
+                    formGets += 1;
+                    if (heldGet != null) {
+                        const d = heldGet;
+                        heldGet = null;
+                        return d.promise;
+                    }
+                    if (armed && failValidation) {
+                        return { ok: false, status: 500, json: null };
+                    }
+                    if (armed && mode === "answered") {
+                        return { ok: true, status: 200, json: { data: [] } };
+                    }
+                    if (armed && mode === "changed") {
+                        return { ok: true, status: 200, json: { data: [Object.assign({}, form, { title: "Changed scope" })] } };
+                    }
+                    return { ok: true, status: 200, json: { data: forms } };
+                }
+                if (method === "POST") {
+                    posts.push({ path: path, body: body });
+                    return { ok: true, status: 204, json: null };
+                }
+                return base(method, path, body);
+            },
+        });
+        await settle(h);
+        h.popover.open = true;
+        let env = envOf(h);
+        const first = entryFor(env.sections, "form_guard_" + mode);
+        assert.ok(first, mode + ": the form is initially actionable");
+        const oldBlocked = first.blocked;
+        env.enterCard(first);
+        await tick();
+        const field = h.editors[1];
+        field.SetText("keeper");
+        const oldSubmitted = field.listeners.submitted.slice();
+
+        recorded.restore(root.id);
+        await settle(h);
+        env = envOf(h);
+        const fresh = entryFor(env.sections, "form_guard_" + mode);
+        assert.ok(fresh, mode + ": fresh read confirms the form");
+        assert.notEqual(fresh.blocked.auth, oldBlocked.auth, mode + ": restore rotates authorization");
+        assert.equal(field.Text(), "keeper", mode + ": the draft is preserved before the explicit Send");
+
+        if (mode === "stale") {
+            env.submit(oldBlocked);
+            for (const fn of oldSubmitted) {
+                fn();
+            }
+            await settle(h);
+            assert.equal(posts.length, 0, mode + ": stale callbacks never POST");
+            continue;
+        }
+        armed = true;
+        const getsBefore = formGets;
+        if (mode === "rearchived") {
+            const held = deferred();
+            heldGet = held;
+            env.submit(fresh.blocked);
+            await tick();
+            assert.ok(formGets > getsBefore, mode + ": the explicit Send starts its validation GET");
+            assert.equal(posts.length, 0, mode + ": no POST occurs while validation is deferred");
+            fire(h, "session.archived", { type: "session.archived", serverId: "local", data: { sessionID: root.id } });
+            assert.equal(entryFor(sectionsOf(h), "form_guard_" + mode), null, mode + ": re-archive revokes the live claim");
+            held.resolve({ ok: true, status: 200, json: { data: forms } });
+            await settle(h);
+            assert.equal(posts.length, 0, mode + ": a re-archive during validation POSTs nothing");
+            continue;
+        }
+        failValidation = mode === "failed";
+        env.submit(fresh.blocked);
+        await settle(h);
+        assert.ok(formGets > getsBefore, mode + ": the explicit Send validates against fresh pending");
+        const reason = mode === "answered"
+            ? "an already answered request"
+            : mode === "changed"
+                ? "a changed validation scope"
+                : "a failed validation";
+        assert.equal(posts.length, 0, mode + ": " + reason + " never POSTs");
+    }
+});
+
+test("a restored draft keeps its fresh-validation requirement across 256 distinct other validation marks", async function () {
+    const rootA = localSession("root_marks_a", { status: "idle" });
+    const formA = formItem("form_marks_a", rootA.id, {
+        title: "Draft A",
+        fields: [{ key: "reply", type: "text", title: "Reply" }],
+    });
+    const otherRoots = [];
+    const forms = [formA];
+    for (let i = 0; i < 256; i++) {
+        const other = localSession("root_marks_" + i, { status: "idle" });
+        otherRoots.push(other);
+        forms.push(formItem("form_marks_" + i, other.id, {
+            title: "Other " + i,
+            fields: [{ key: "reply", type: "text", title: "Reply" }],
+        }));
+    }
+    const roots = [rootA].concat(otherRoots);
+    const posts = [];
+    let formGets = 0;
+    let failValidation = false;
+    const base = liveRespond(roots, { forms: forms });
+    const h = await booted({
+        sessions: roots,
+        position: "header",
+        respond: function (method, path, body) {
+            if (method === "GET" && path.indexOf("local:/api/form") === 0) {
+                formGets += 1;
+                if (failValidation) {
+                    return { ok: false, status: 500, json: null };
+                }
+                return { ok: true, status: 200, json: { data: forms } };
+            }
+            if (method === "POST") {
+                posts.push({ path: path, body: body });
+                return { ok: true, status: 204, json: null };
+            }
+            return base(method, path, body);
+        },
+    });
+    await settle(h);
+    h.popover.open = true;
+    let env = envOf(h);
+    const first = entryFor(env.sections, "form_marks_a");
+    assert.ok(first);
+    env.enterCard(first);
+    await tick();
+    const field = h.editors[1];
+    field.SetText("draft A");
+
+    recorded.restore(rootA.id);
+    await settle(h);
+    env = envOf(h);
+    assert.ok(entryFor(env.sections, "form_marks_a"), "restore confirms draft A's form");
+    assert.equal(field.Text(), "draft A", "restore preserves draft A");
+
+    for (const other of otherRoots) {
+        fire(h, "session.unarchived", { type: "session.unarchived", serverId: "local", data: { sessionID: other.id } });
+    }
+    await settle(h);
+    await settle(h);
+
+    fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: rootA.id } });
+    await settle(h);
+    env = envOf(h);
+    const fresh = entryFor(env.sections, "form_marks_a");
+    assert.ok(fresh, "draft A's form refreshes after the other validation marks");
+    assert.equal(field.Text(), "draft A", "draft A is still preserved before explicit Send");
+
+    failValidation = true;
+    const getsBefore = formGets;
+    env.submit(fresh.blocked);
+    await settle(h);
+    assert.ok(formGets > getsBefore, "explicit Send validates draft A against fresh pending");
+    assert.equal(posts.length, 0, "a failed validation never POSTs draft A after 256 other validation marks");
+});
+
+test("Server.Connected(false) revokes live pending and fences stale reads; reconnect true needs fresh confirmation and old handlers stay inert", async function () {
+    for (const kind of ["permission", "form"]) {
+        const root = localSession("root_conn_" + kind, { status: "idle" });
+        const requestId = kind === "permission" ? "p_conn_" + kind : "f_conn_" + kind;
+        const posts = [];
+        let pageGets = 0;
+        let heldPage = null;
+        let servePending = true;
+        const over = {
+            request: function (method, path, body) {
+                if (method === "POST") {
+                    posts.push({ path: path, body: body });
+                    return { ok: true, status: 204, json: null };
+                }
+                return { ok: false, status: 500, json: null };
+            },
+        };
+        if (kind === "permission") {
+            over.permissions = [permissionItem(requestId, root.id)];
+        } else {
+            over.forms = [formItem(requestId, root.id, {
+                title: "Connection form",
+                fields: [{ key: "reply", type: "text", title: "Reply" }],
+            })];
+        }
+        const base = liveRespond([root], over);
+        const h = await booted({
+            sessions: [root],
+            position: "header",
+            respond: function (method, path, body) {
+                if (method === "GET" && path.indexOf("local:/api/session?") === 0) {
+                    pageGets += 1;
+                    if (heldPage != null) {
+                        const d = heldPage;
+                        heldPage = null;
+                        return d.promise;
+                    }
+                    return base(method, path, body);
+                }
+                if (method === "GET") {
+                    const pendingPath = kind === "permission" ? "local:/api/permission/request" : "local:/api/form";
+                    if (path.indexOf(pendingPath) === 0) {
+                        if (!servePending) {
+                            return { ok: true, status: 200, json: { data: [] } };
+                        }
+                        return base(method, path, body);
+                    }
+                }
+                return base(method, path, body);
+            },
+        });
+        await settle(h);
+        h.popover.open = true;
+        let env = envOf(h);
+        const first = entryFor(env.sections, requestId);
+        assert.ok(first, kind + ": the pending request renders");
+        const oldBlocked = first.blocked;
+        let field = null;
+        let oldSubmitted = [];
+        if (kind === "form") {
+            env.enterCard(first);
+            await tick();
+            field = h.editors[1];
+            field.SetText("draft on connection");
+            oldSubmitted = field.listeners.submitted.slice();
+        }
+
+        const held = deferred();
+        heldPage = held;
+        const beforeInFlight = pageGets;
+        fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: root.id } });
+        await tick();
+        assert.equal(pageGets, beforeInFlight + 1, kind + ": a read is in flight before disconnect");
+
+        h.fireConnected(false);
+        let sec = sectionsOf(h);
+        assert.equal(entryFor(sec, requestId), null, kind + ": disconnect revokes the live claim at once");
+        const nav = sec.needs.find(function (e) { return e.session.id === root.id; });
+        assert.ok(nav, kind + ": the disconnected owner remains available for navigation");
+        assert.equal(nav.blocked, null, kind + ": disconnect is navigation-only");
+        const oldAction = function () {
+            env = envOf(h);
+            if (kind === "permission") {
+                env.decide(oldBlocked, "always");
+            } else {
+                env.submit(oldBlocked);
+            }
+        };
+        oldAction();
+        for (const fn of oldSubmitted) {
+            fn();
+        }
+        await settle(h);
+        assert.equal(posts.length, 0, kind + ": old handlers never POST after disconnect");
+
+        held.resolve({ ok: true, status: 200, json: { data: [root] } });
+        await settle(h);
+        await settle(h);
+        sec = sectionsOf(h);
+        assert.equal(entryFor(sec, requestId), null, kind + ": the in-flight read across disconnect cannot publish actionable pending");
+        assert.equal(envOf(h).partial, true, kind + ": the fenced read keeps coverage partial");
+        oldAction();
+        await settle(h);
+        assert.equal(posts.length, 0, kind + ": stale handlers stay inert after the fenced read");
+
+        servePending = false;
+        h.fireConnected(true);
+        await settle(h);
+        sec = sectionsOf(h);
+        assert.equal(entryFor(sec, requestId), null, kind + ": reconnect true alone never revives cached authorization");
+        oldAction();
+        for (const fn of oldSubmitted) {
+            fn();
+        }
+        await settle(h);
+        assert.equal(posts.length, 0, kind + ": old handlers stay inert across reconnect true");
+
+        servePending = true;
+        fire(h, "session.viewed", { type: "session.viewed", serverId: "local", data: { sessionID: root.id } });
+        await settle(h);
+        sec = sectionsOf(h);
+        const fresh = entryFor(sec, requestId);
+        assert.ok(fresh, kind + ": a fresh read after reconnect confirms the pending request");
+        assert.notEqual(fresh.blocked.auth, oldBlocked.auth, kind + ": reconnect confirmation rotates authorization");
+        oldAction();
+        for (const fn of oldSubmitted) {
+            fn();
+        }
+        await settle(h);
+        assert.equal(posts.length, 0, kind + ": old handlers stay inert after fresh confirmation");
+        env = envOf(h);
+        if (kind === "permission") {
+            env.decide(fresh.blocked, "always");
+        } else {
+            env.enterCard(entryFor(env.sections, requestId));
+            await tick();
+            const freshField = h.editors[1];
+            freshField.SetText("after reconnect");
+            env = envOf(h);
+            env.submit(fresh.blocked);
+        }
+        await settle(h);
+        assert.equal(posts.length, 1, kind + ": only the fresh confirmed control posts once");
+    }
 });

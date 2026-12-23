@@ -12,7 +12,7 @@ function uid(server, id) {
 }
 
 function empty() {
-    return { needs: [], working: [], recent: [], unread: 0 };
+    return { needs: [], archivedPending: [], working: [], recent: [], unread: 0 };
 }
 
 function emptyExtra() {
@@ -42,6 +42,9 @@ function firstSet(...values) {
 function gone(s, live) {
     if (live == null || s.serverId !== "local") {
         return false;
+    }
+    if (live.deleted && live.deleted[s.id]) {
+        return true;
     }
     if (live.archived && live.archived[s.id]) {
         return true;
@@ -124,10 +127,13 @@ function sections(list, extra) {
                 families[key] = f;
                 order.push(key);
             }
-            if (s.status === "waiting-permission") {
-                f.approval = true;
-            } else if (s.status === "waiting-question") {
-                f.input = true;
+            const resolvedHost = s.serverId === "local" && extra.resolvedWaiting && extra.resolvedWaiting[s.id];
+            if (!resolvedHost) {
+                if (s.status === "waiting-permission") {
+                    f.approval = true;
+                } else if (s.status === "waiting-question") {
+                    f.input = true;
+                }
             }
             if (s.busy || s.status === "busy") {
                 f.busy = true;
@@ -212,6 +218,168 @@ function sections(list, extra) {
     // Recent: newest first.
     settled.sort(descending);
     out.recent = settled;
+
+    // Pending requests under a confirmed archived owner or ancestor: navigation-only, one row
+    // per owner (permission priority), never part of the live family ranking, unread total or
+    // archive-unconfirmed group. Deletion wins; unarchiving one link keeps another archived
+    // ancestor's evidence until no confirmed archived link remains.
+    const archivedOwners = dict();
+    const rawArchived = Array.isArray(extra.archivedPending) ? extra.archivedPending : [];
+    for (const item of rawArchived) {
+        if (item == null || typeof item !== "object") {
+            continue;
+        }
+        const b = item.blocked;
+        const ownerId = item.ownerId;
+        if (b == null || typeof b !== "object" || typeof ownerId !== "string" || b.sessionId !== ownerId) {
+            continue;
+        }
+        if (b.kind !== "permission" && b.kind !== "question") {
+            continue;
+        }
+        const chain = Array.isArray(item.chain) && item.chain.length > 0 ? item.chain : [ownerId];
+        let skip = false;
+        for (const id of chain) {
+            if (extra.live != null && extra.live.deleted && extra.live.deleted[id]) {
+                skip = true;
+                break;
+            }
+        }
+        if (skip) {
+            continue;
+        }
+        const confirmed = Array.isArray(item.archivedChain) && item.archivedChain.length > 0 ? item.archivedChain : chain;
+        let stillArchived = false;
+        for (const id of confirmed) {
+            if (extra.live == null) {
+                stillArchived = true;
+                break;
+            }
+            const deleted = extra.live.deleted && extra.live.deleted[id];
+            const unarchived = extra.live.unarchived && extra.live.unarchived[id];
+            if (!deleted && !unarchived) {
+                stillArchived = true;
+                break;
+            }
+        }
+        if (!stillArchived) {
+            continue;
+        }
+        const ownerKey = uid("local", ownerId);
+        const held = byUid[ownerKey];
+        const session = held != null ? held : item.session != null && typeof item.session === "object" ? item.session : {
+            id: ownerId,
+            serverId: "local",
+            title: "",
+            directory: typeof item.directory === "string" ? item.directory : "",
+            location: { directory: typeof item.directory === "string" ? item.directory : "" },
+            created: 0,
+            updated: 0,
+        };
+        const status = b.kind === "permission" ? "approval" : "input";
+        const since = firstSet(item.since, session.updated, session.created);
+        const current = archivedOwners[ownerKey];
+        if (current == null || (current.blocked.kind !== "permission" && b.kind === "permission")) {
+            archivedOwners[ownerKey] = { session: session, status: status, since: since, unread: false, blocked: b };
+        }
+    }
+    const archived = [];
+    for (const ownerKey of Object.keys(archivedOwners)) {
+        archived.push(archivedOwners[ownerKey]);
+    }
+    archived.sort(ascending);
+    out.archivedPending = archived;
+
+    // A confirmed archived owner is navigation-only there and must not also have a normal row.
+    if (archived.length > 0) {
+        const drop = function (list) {
+            return list.filter(function (e) {
+                return archivedOwners[uid(e.session.serverId, e.session.id)] == null;
+            });
+        };
+        out.needs = drop(out.needs);
+        out.working = drop(out.working);
+        out.recent = drop(out.recent);
+        let unreadLeft = 0;
+        for (const e of out.needs) {
+            if (e.unread) {
+                unreadLeft += 1;
+            }
+        }
+        for (const e of out.working) {
+            if (e.unread) {
+                unreadLeft += 1;
+            }
+        }
+        for (const e of out.recent) {
+            if (e.unread) {
+                unreadLeft += 1;
+            }
+        }
+        out.unread = unreadLeft;
+    }
+
+    // Uncertain archive visibility (detail unresolved/partial/offline): safe owner navigation
+    // only, in Catch up with no blocked action, never in archivedPending and never duplicating
+    // an owner already shown elsewhere: an owner in Working/Recent moves to Catch up.
+    const needKeys = dict();
+    for (const e of out.needs) {
+        needKeys[uid(e.session.serverId, e.session.id)] = true;
+    }
+    const uncertainOwners = dict();
+    const rawUncertain = Array.isArray(extra.uncertainPending) ? extra.uncertainPending : [];
+    for (const item of rawUncertain) {
+        if (item == null || typeof item !== "object") {
+            continue;
+        }
+        const b = item.blocked;
+        const ownerId = item.ownerId;
+        if (b == null || typeof b !== "object" || typeof ownerId !== "string" || b.sessionId !== ownerId) {
+            continue;
+        }
+        if (b.kind !== "permission" && b.kind !== "question") {
+            continue;
+        }
+        const ownerKey = uid("local", ownerId);
+        if (archivedOwners[ownerKey] != null || needKeys[ownerKey]) {
+            continue;
+        }
+        const held = byUid[ownerKey];
+        const session = held != null ? held : item.session != null && typeof item.session === "object" ? item.session : {
+            id: ownerId,
+            serverId: "local",
+            title: "",
+            directory: typeof item.directory === "string" ? item.directory : "",
+            location: { directory: typeof item.directory === "string" ? item.directory : "" },
+            created: 0,
+            updated: 0,
+        };
+        const status = b.kind === "permission" ? "approval" : "input";
+        const since = firstSet(item.since, session.updated, session.created);
+        const current = uncertainOwners[ownerKey];
+        if (current == null || (current.status !== "approval" && b.kind === "permission")) {
+            uncertainOwners[ownerKey] = { session: session, status: status, since: since, unread: false, blocked: null };
+        }
+    }
+    if (Object.keys(uncertainOwners).length > 0) {
+        const move = function (list) {
+            return list.filter(function (e) {
+                const k = uid(e.session.serverId, e.session.id);
+                if (uncertainOwners[k] == null) {
+                    return true;
+                }
+                if (e.unread) {
+                    out.unread = Math.max(0, out.unread - 1);
+                }
+                return false;
+            });
+        };
+        out.working = move(out.working);
+        out.recent = move(out.recent);
+        for (const ownerKey of Object.keys(uncertainOwners)) {
+            out.needs.push(uncertainOwners[ownerKey]);
+        }
+    }
     return out;
 }
 
@@ -221,7 +389,11 @@ function digest(s) {
     for (const e of s.needs) {
         ids.push(e.session.id);
     }
-    return s.needs.length + ":" + s.working.length + ":" + s.unread + ":" + ids.join(",");
+    const archived = [];
+    for (const e of s.archivedPending || []) {
+        archived.push(e.session.id + ":" + (e.blocked ? e.blocked.id : ""));
+    }
+    return s.needs.length + ":" + s.working.length + ":" + s.unread + ":" + ids.join(",") + "|" + archived.join(",");
 }
 
 // A folder's last part, for the line under a row's title.

@@ -8,6 +8,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const Module = require("node:module");
 const path = require("node:path");
 
@@ -87,6 +88,12 @@ Module._load = function (request, parent, isMain) {
     if (request === "@self/history-view") {
         return require(path.join(PLUGIN, "history-view.js"));
     }
+    if (request === "@self/model") {
+        return require(path.join(PLUGIN, "model.js"));
+    }
+    if (request === "@self/reply") {
+        return require(path.join(PLUGIN, "reply.js"));
+    }
     return originalLoad.call(this, request, parent, isMain);
 };
 
@@ -130,10 +137,15 @@ function fakeCtx(answers) {
     const queue = answers.slice();
     const calls = [];
     const editors = [];
+    const toasts = [];
+    // The host's one active keyboard target: an element key, or a popover's container while it
+    // opens. Requests run in call order, so a later Layout.Focus wins over the container focus.
+    let activeKey = null;
+    let lastPopover = null;
     const services = {
         Server: {
-            RequestAsync: async function (method, p) {
-                calls.push({ kind: "fetch", method: method, path: p });
+            RequestAsync: async function (method, p, body) {
+                calls.push({ kind: "fetch", method: method, path: p, body: body });
                 const answer = queue.shift();
                 if (answer === undefined) {
                     throw new Error("no queued answer");
@@ -150,8 +162,20 @@ function fakeCtx(answers) {
         },
         Popover: {
             openId: null,
-            Toggle: function (spec) { this.openId = spec.id; calls.push({ kind: "popover.toggle", spec: spec }); },
-            Close: function () { const id = this.openId; this.openId = null; calls.push({ kind: "popover.close", id: id }); },
+            Toggle: function (spec) {
+                lastPopover = spec;
+                this.openId = spec.id;
+                // The host focuses the opened popover's container before any queued Focus.
+                activeKey = "popover:" + spec.id;
+                calls.push({ kind: "popover.toggle", spec: spec });
+            },
+            Close: function () {
+                const id = this.openId;
+                this.openId = null;
+                // The trigger key is the documented focus restoration on dismissal.
+                activeKey = lastPopover == null ? null : lastPopover.triggerKey;
+                calls.push({ kind: "popover.close", id: id });
+            },
             IsOpen: function (id) { return this.openId === id; },
         },
         Tabs: {
@@ -164,14 +188,28 @@ function fakeCtx(answers) {
             Locale: function () { return { id: "en" }; },
         },
         System: { Now: function () { return 1765000000000; } },
-        Layout: { Focus: function (key) { calls.push({ kind: "focus", key: key }); } },
+        Layout: {
+            Focus: function (key) {
+                activeKey = key;
+                calls.push({ kind: "focus", key: key });
+            },
+        },
         Theme: { Current: function () { return { id: "light" }; }, IsDark: function () { return false; } },
+        Toast: {
+            Show: function (spec) {
+                toasts.push(spec);
+                calls.push({ kind: "toast", spec: spec });
+                return { Dismiss: function () {}, Update: function () {} };
+            },
+        },
     };
     return {
         calls: calls,
         dialog: services.Dialog,
         popover: services.Popover,
         editors: editors,
+        toasts: toasts,
+        activeKey: function () { return activeKey; },
         ctx: {
             GetService: function (name) { return services[name]; },
             CreateSignal: function () {
@@ -185,15 +223,16 @@ function fakeCtx(answers) {
             },
             CreateEditor: function () {
                 let text = "";
+                let focused = false;
                 const changed = [];
                 const keys = [];
                 const editor = {
                     Text: function () { return text; },
                     SetText: function (v) { text = v; for (const fn of changed) fn(v); },
                     Version: function () { return text.length; },
-                    Focus: function () {},
-                    Blur: function () {},
-                    Focused: function () { return false; },
+                    Focus: function () { focused = true; },
+                    Blur: function () { focused = false; },
+                    Focused: function () { return focused; },
                     Changed: { Connect: function (fn) { changed.push(fn); return { Disconnect: function () {} }; } },
                     Submitted: { Connect: function () { return { Disconnect: function () {} }; } },
                     FocusChanged: { Connect: function () { return { Disconnect: function () {} }; } },
@@ -263,12 +302,16 @@ function envFor(over) {
         days: 0,
         status: "all",
         query: "",
+        refreshing: false,
+        stale: false,
         filter: { Version: function () { return 0; } },
         projects: [],
         version: 1,
         scrollTo: null,
         move: function () {},
         open: function () {},
+        restore: function () {},
+        refresh: function () {},
         loadMore: function () {},
         retry: function () {},
         setTime: function () {},
@@ -290,9 +333,18 @@ function rowData(id, over) {
 }
 
 const viewModule = require(path.join(PLUGIN, "history-view.js"));
+const inboxViewModule = require(path.join(PLUGIN, "view.js"));
 
 function byKey(tree, key) {
     return all(tree).find(function (n) { return n.props && n.props.key === key; });
+}
+
+// The project picker's scroller is keyed by its query, so a retype starts a fresh scroll position.
+// A lookup by prefix keeps a test about the list from having to know which query drew it.
+function projectList(tree) {
+    return all(tree).find(function (n) {
+        return n.props && String(n.props.key || "").indexOf("session-history-project-list") === 0;
+    });
 }
 
 // The parent node of a given node, depth first: used to prove where the picker panel lives.
@@ -600,9 +652,13 @@ test("the filters are present, carry current values, and hand picks to the contr
     }));
     const selects = all(tree).filter(function (n) { return n.kind === "select"; });
     // Project is an in-flow disclosure trigger; Status and Last updated stay native selects, in
-    // that order, so Status is the neighbour of All time.
-    assert.equal(selects.length, 2);
-    const [status, time] = selects;
+    // that order, so Status is the neighbour of All time; More is the header overflow select.
+    assert.equal(selects.length, 3);
+    const status = byKey(tree, "session-history-status");
+    const time = byKey(tree, "session-history-time");
+    assert.equal(selects[0], status);
+    assert.equal(selects[1], time);
+    assert.equal(selects[2], byKey(tree, "session-history-overflow"));
     assert.equal(status.props.key, "session-history-status");
     assert.equal(status.props.value, "archived");
     assert.deepEqual(status.props.options.map(function (o) { return o.value; }), ["all", "active", "archived"]);
@@ -654,7 +710,11 @@ test("the scope line is always drawn, so the all-projects/all-archive view is st
 test("both filter selects stay native neighbours in one shrinkable toolbar cell", function () {
     const tree = viewModule.render(view(), envFor({}));
     const selects = all(tree).filter(function (n) { return n.kind === "select"; });
-    assert.deepEqual(selects.map(function (n) { return n.props.key; }), ["session-history-status", "session-history-time"]);
+    assert.deepEqual(selects.map(function (n) { return n.props.key; }), [
+        "session-history-status",
+        "session-history-time",
+        "session-history-overflow",
+    ]);
     for (const select of selects) {
         // Same native control, not a custom menu: labelled, and none of the picker popover machinery.
         assert.equal(typeof select.props.label, "string");
@@ -662,7 +722,7 @@ test("both filter selects stay native neighbours in one shrinkable toolbar cell"
         assert.equal(typeof select.props.w, "number");
     }
     // Status is drawn before Last updated, in the cell that follows the project trigger's cell, and
-    // that cell may shrink so the search field keeps its room.
+    // that cell may shrink so the search field keeps its room. The More overflow follows that cell.
     const cell = parentOf(tree, selects[0]);
     assert.equal(parentOf(tree, selects[1]), cell);
     assert.equal(cell.kind, "row");
@@ -670,8 +730,9 @@ test("both filter selects stay native neighbours in one shrinkable toolbar cell"
     assert.equal(cell.props.minW, 0);
     const toolbar = parentOf(tree, cell);
     assert.equal(toolbar.kind, "row");
-    assert.equal(toolbar.children.length, 3);
+    assert.equal(toolbar.children.length, 4);
     assert.equal(toolbar.children[2], cell);
+    assert.equal(toolbar.children[3], byKey(tree, "session-history-overflow"));
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -874,7 +935,7 @@ test("the popover root is the nominal width on an opaque floating surface with o
     assert.equal(tree.props.minH, 0);
 
     // The options scroller is the documented list, capped at about four compact rows.
-    const list = byKey(tree, "session-history-project-list");
+    const list = projectList(tree);
     assert.equal(list.props.role, "list");
     assert.equal(list.props.focusGroup, true);
     assert.equal(list.props.scrollY, true);
@@ -882,8 +943,8 @@ test("the popover root is the nominal width on an opaque floating surface with o
     assert.equal(list.props.minH, 0);
     assert.equal(list.props.maxH >= 105 && list.props.maxH <= 116, true);
 
-    // The dialog keeps one row of three toolbar cells: search, the project trigger, then the
-    // filters cell (Status beside Last updated). The popover content is not in it.
+    // The dialog keeps one row of header cells: search, the project trigger, the filters cell
+    // (Status beside Last updated), then the More overflow. The popover content is not in it.
     const dialog = viewModule.render(view(), envFor({ projects: projects }));
     const trigger = byKey(dialog, "session-history-project-trigger");
     const column = parentOf(dialog, trigger);
@@ -892,12 +953,12 @@ test("the popover root is the nominal width on an opaque floating surface with o
     const toolbar = parentOf(dialog, column);
     assert.equal(toolbar.kind, "row");
     assert.equal(toolbar.props.align, "start");
-    assert.equal(toolbar.children.length, 3);
+    assert.equal(toolbar.children.length, 4);
     assert.deepEqual(
         all(dialog).filter(function (n) { return n.kind === "select"; }).map(function (n) { return n.props.key; }),
-        ["session-history-status", "session-history-time"],
+        ["session-history-status", "session-history-time", "session-history-overflow"],
     );
-    assert.equal(byKey(dialog, "session-history-project-list"), undefined);
+    assert.equal(projectList(dialog), undefined);
     assert.equal(byKey(dialog, "session-history-project-search"), undefined);
     assert.equal(byKey(dialog, "session-history-project-all"), undefined);
 });
@@ -1132,7 +1193,7 @@ test("the trigger opens the native project popover and focuses its search once",
     // The content comes from the popover's own registered render, not the dialog tree.
     const tree = made.popoverSpec.render(view());
     assert.ok(byKey(tree, "session-history-project-search"));
-    assert.ok(byKey(tree, "session-history-project-list"));
+    assert.ok(projectList(tree));
 
     // Pressing again closes it and leaves no new focus intent behind.
     made.calls.length = 0;
@@ -1140,6 +1201,84 @@ test("the trigger opens the native project popover and focuses its search once",
     await tick();
     await tick();
     assert.equal(made.calls.some(function (c) { return c.kind === "popover.close"; }), true);
+    assert.deepEqual(focusKeys(made.calls), []);
+});
+
+test("clicking the trigger routes typing to the project search field, and reopen or dismissal never steals it", async function () {
+    const made = await openHistory(sessionsWithCatalog());
+    const trigger = byKey(made.spec.render(view(), {}), "session-history-project-trigger");
+    // The active host key names the field: resolve its editor from that rendered field, never by
+    // editor index, so the check follows the host's actual keyboard target.
+    function activeField() {
+        const key = made.activeKey();
+        return key == null ? undefined : byKey(made.popoverSpec.render(view()), key);
+    }
+    function type(text) {
+        const field = activeField();
+        if (!field || field.kind !== "field") {
+            return false;
+        }
+        field.props.editor.SetText(field.props.editor.Text() + text);
+        return true;
+    }
+
+    // Click open: assert the host key and type before either tick. A deferred focus would still
+    // leave the popover container active here, so this text would be lost.
+    made.calls.length = 0;
+    const realDefer = globalThis.task.defer;
+    let deferred = 0;
+    globalThis.task.defer = function (fn) {
+        deferred += 1;
+        return realDefer(fn);
+    };
+    try {
+        trigger.props.onPress();
+    } finally {
+        globalThis.task.defer = realDefer;
+    }
+    // The old deferred focus scheduled exactly one callback here; the field focus is synchronous.
+    assert.equal(deferred, 0);
+    const ordered = made.calls
+        .filter(function (c) { return c.kind === "popover.toggle" || c.kind === "focus"; })
+        .map(function (c) { return c.kind === "focus" ? "focus:" + c.key : c.kind; });
+    assert.deepEqual(ordered, ["popover.toggle", "focus:session-history-project-search"]);
+    assert.equal(made.activeKey(), "session-history-project-search");
+    assert.equal(type("beta"), true);
+    await tick();
+    await tick();
+    // Post-tick: a stale deferred focus must not move the keyboard or drop what was typed.
+    assert.equal(made.activeKey(), "session-history-project-search");
+    assert.equal(activeField().props.editor.Text(), "beta");
+    assert.deepEqual(projectRowKeys(made.popoverSpec.render(view())), ["session-history-project-project:prj_b"]);
+
+    // Close: the trigger takes the keyboard back; typing cannot reach the hidden field.
+    trigger.props.onPress();
+    assert.equal(made.activeKey(), "session-history-project-trigger");
+    assert.equal(type("zzz"), false);
+    await tick();
+    await tick();
+    assert.equal(made.activeKey(), "session-history-project-trigger");
+
+    // Reopen: assert the host key and type before either tick again; the query starts fresh.
+    trigger.props.onPress();
+    assert.equal(made.activeKey(), "session-history-project-search");
+    assert.equal(activeField().props.editor.Text(), "");
+    assert.equal(type("alpha"), true);
+    await tick();
+    await tick();
+    // Post-tick: the reopened field still owns the keyboard and the typed query.
+    assert.equal(made.activeKey(), "session-history-project-search");
+    assert.equal(activeField().props.editor.Text(), "alpha");
+    assert.deepEqual(projectRowKeys(made.popoverSpec.render(view())), ["session-history-project-project:prj_a"]);
+
+    // Dismissal: the trigger keeps the keyboard and no late focus retakes it.
+    made.calls.length = 0;
+    made.spec.onDismiss();
+    assert.equal(made.activeKey(), "session-history-project-trigger");
+    assert.equal(type("x"), false);
+    await tick();
+    await tick();
+    assert.equal(made.activeKey(), "session-history-project-trigger");
     assert.deepEqual(focusKeys(made.calls), []);
 });
 
@@ -1153,7 +1292,7 @@ test("the popover field claims no keys: Escape and focus restoration stay the ho
     assert.equal(byKey(dialog, "session-history-project-trigger").props.menuTrigger, true);
 });
 
-test("a deferred project focus does not land once the popover is closed", async function () {
+test("opening then immediately closing leaves the trigger focused, with no late focus", async function () {
     const made = await openHistory([PAGE_EMPTY, CATALOG_EMPTY]);
     made.calls.length = 0;
     const trigger = byKey(made.spec.render(view(), {}), "session-history-project-trigger");
@@ -1161,7 +1300,9 @@ test("a deferred project focus does not land once the popover is closed", async 
     trigger.props.onPress();
     await tick();
     await tick();
-    assert.deepEqual(focusKeys(made.calls), []);
+    // The open's field focus is synchronous and ordered before the close; nothing follows it.
+    assert.deepEqual(focusKeys(made.calls), ["session-history-project-search"]);
+    assert.equal(made.activeKey(), "session-history-project-trigger");
     assert.equal(made.popover.openId, null);
 });
 
@@ -1169,16 +1310,16 @@ test("the project popover content is a separate registered surface, never in the
     const made = await openHistory(sessionsWithCatalog());
     const closed = made.spec.render(view(), {});
     assert.equal(byKey(closed, "session-history-project-search"), undefined);
-    assert.equal(byKey(closed, "session-history-project-list"), undefined);
+    assert.equal(projectList(closed), undefined);
     assert.equal(byKey(closed, "session-history-project-all"), undefined);
     assert.equal(projectRowKeys(closed).length, 0);
     const toolbar = parentOf(closed, parentOf(closed, byKey(closed, "session-history-project-trigger")));
-    assert.equal(toolbar.children.length, 3);
+    assert.equal(toolbar.children.length, 4);
 
     // The popover's own render carries the picker; the History list and footer stay in the dialog.
     const popover = made.popoverSpec.render(view());
     assert.ok(byKey(popover, "session-history-project-search"));
-    assert.ok(byKey(popover, "session-history-project-list"));
+    assert.ok(projectList(popover));
     assert.equal(historyRowIds(closed).length, 2);
     assert.ok(footerTexts(closed).length > 0);
 });
@@ -1291,16 +1432,17 @@ test("shortcut-closing and reopening History closes the popover", async function
     assert.equal(made.popover.openId, null);
 });
 
-test("a close before the deferred focus runs leaves one intent, with no stale focus", async function () {
+test("a close before the next draw leaves no deferred focus to steal the keyboard", async function () {
     const made = await openHistory([PAGE_EMPTY, CATALOG_EMPTY]);
     const trigger = byKey(made.spec.render(view(), {}), "session-history-project-trigger");
     made.calls.length = 0;
-    // Open then close before the deferred focus runs: only the close's intent lands.
+    // Open then close: the open's synchronous field focus happens once, then the trigger wins.
     trigger.props.onPress();
     trigger.props.onPress();
     await tick();
     await tick();
-    assert.deepEqual(focusKeys(made.calls), []);
+    assert.deepEqual(focusKeys(made.calls), ["session-history-project-search"]);
+    assert.equal(made.activeKey(), "session-history-project-trigger");
 
     // A fresh open focuses its search exactly once.
     made.calls.length = 0;
@@ -1441,4 +1583,997 @@ test("an exhausted walk with a status that finds nothing reports nothing and sto
     await tick();
     tree = made.spec.render(view(), {});
     assert.equal(byKey(tree, "session-history-status").props.value, "archived");
+});
+
+// ---------------------------------------------------------------------------------------------
+// Unarchive
+
+test("only an archived row draws Unarchive, and it is a sibling of the row, never inside it", function () {
+    const tree = viewModule.render(view(), envFor({
+        rows: [rowData("live"), rowData("arch", { archived: true })],
+    }));
+    const buttons = all(tree).filter(function (n) { return n.kind === "button"; });
+    // The dialog's footer carries Refresh; the row's own trailing action is Unarchive alone.
+    assert.equal(buttons.some(function (n) { return n.props.key === "session-history-refresh"; }), true);
+    const rowButtons = buttons.filter(function (n) { return n.props.key !== "session-history-refresh"; });
+    assert.deepEqual(rowButtons.map(function (n) { return n.props.key; }), ["history-unarchive-arch"]);
+    const button = rowButtons[0];
+    assert.equal(button.props.text, "history.unarchive");
+    assert.equal(button.props.loading, false);
+    assert.equal(byKey(tree, "history-row-arch").children.some(function (n) { return n.props && n.props.key === "session-history-refresh"; }), false);
+
+    // The button is beside the row frame, not among its children: a nested press would open the
+    // session as well.
+    const rowFrame = byKey(tree, "history-row-arch");
+    assert.equal(parentOf(tree, button) !== rowFrame, true);
+    assert.equal(rowFrame.children.some(function (n) { return n.kind === "button"; }), false);
+    const slot = byKey(tree, "history-slot-arch");
+    // The button sits in its chip: a non-interactive wrapper carrying the archive-chip tokens,
+    // with no handlers of its own, as the slot's second child beside the row.
+    const chip = byKey(tree, "history-unarchive-chip-arch");
+    assert.equal(parentOf(tree, chip), slot);
+    assert.equal(parentOf(tree, button), chip);
+    assert.equal(chip.props.fill, "surface-1");
+    assert.equal(chip.props.border, "border-weak");
+    assert.equal(chip.props.radius, 4);
+    assert.equal(chip.props.shrink, false);
+    assert.equal(chip.props.role, undefined);
+    assert.equal(chip.props.onPress, undefined);
+    assert.equal(chip.props.onKey, undefined);
+    assert.equal(button.props.variant, "ghost-muted");
+    assert.equal(button.props.shrink, undefined);
+    // The row lives in the slot too, inside its own width cell, so both share one line.
+    assert.equal(parentOf(tree, parentOf(tree, rowFrame)), slot);
+
+    // An active row keeps exactly the old shape: no slot, no button.
+    assert.equal(byKey(tree, "history-slot-live"), undefined);
+    assert.equal(all(tree).some(function (n) { return n.props && n.props.key === "history-unarchive-live"; }), false);
+});
+
+test("Unarchive's press restores that row and never opens the session", function () {
+    const restored = [];
+    const opened = [];
+    const tree = viewModule.render(view(), envFor({
+        rows: [rowData("arch", { archived: true })],
+        restore: function (item) { restored.push(item.id); },
+        open: function (item) { opened.push(item.id); },
+    }));
+    const button = byKey(tree, "history-unarchive-arch");
+    button.props.onPress();
+    assert.deepEqual(restored, ["arch"]);
+    assert.deepEqual(opened, []);
+});
+
+test("while a restore runs its button is loading, other rows are inert, and the row stays", function () {
+    const tree = viewModule.render(view(), envFor({
+        rows: [rowData("arch", { archived: true }), rowData("other", { archived: true })],
+        restoring: "arch",
+    }));
+    const busy = byKey(tree, "history-unarchive-arch");
+    // The busy row shows the host's loader; the rest stay drawn but take no press until it settles.
+    assert.equal(busy.props.loading, true);
+    assert.equal(busy.props.disabled, false);
+    const idle = byKey(tree, "history-unarchive-other");
+    assert.equal(idle.props.loading, false);
+    assert.equal(idle.props.disabled, true);
+    // The row itself is still drawn, still archived, and still labelled as such.
+    const rowFrame = byKey(tree, "history-row-arch");
+    assert.ok(rowFrame);
+    assert.match(rowFrame.props.label, /history\.status\.archived/);
+});
+
+test("the Unarchive label names its session and its visible text stays short", function () {
+    const I18n = recordingI18n();
+    const tree = viewModule.render(view(), envFor({
+        I18n: I18n,
+        rows: [rowData("arch", { archived: true, title: "Release notes" })],
+    }));
+    const button = byKey(tree, "history-unarchive-arch");
+    assert.equal(button.props.text, "history.unarchive");
+    const label = I18n.said.find(function (c) { return c.key === "history.unarchive.label"; });
+    assert.ok(label);
+    assert.equal(label.args.title, "Release notes");
+    // An untitled archived session still names itself in the accessible label.
+    const untitled = recordingI18n();
+    viewModule.render(view(), envFor({ I18n: untitled, rows: [rowData("u", { archived: true, title: "" })] }));
+    assert.equal(untitled.said.find(function (c) { return c.key === "history.unarchive.label"; }).args.title, "history.untitled");
+});
+
+test("a restored row's next draw is an active row with no Unarchive button", function () {
+    // The controller mutates the row it holds; the same object drawn again reads active.
+    let drawn = 0;
+    const env = envFor({
+        rows: [],
+        restore: function () {
+            drawn += 1;
+        },
+    });
+    const item = rowData("arch", { archived: true });
+    env.rows = [item];
+    let tree = viewModule.render(view(), env);
+    assert.ok(byKey(tree, "history-unarchive-arch"));
+    item.archived = false;
+    tree = viewModule.render(view(), env);
+    assert.equal(byKey(tree, "history-unarchive-arch"), undefined);
+    assert.equal(texts(tree).includes("history.status.active"), true);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Unarchive, end to end against a stateful fake server
+
+// A server that keeps its sessions in a map, so a PATCH changes what the next GET answers: the
+// dialog's own read then proves what was persisted, not what the view hoped.
+function copySession(s) {
+    return Object.assign({}, s, { time: Object.assign({}, s.time) });
+}
+
+function statefulServer(sessions, patchAnswer) {
+    const store = sessions.map(copySession);
+    const calls = [];
+    let answer = patchAnswer;
+    return {
+        calls: calls,
+        store: store,
+        server: {
+            RequestAsync: async function (method, p, body) {
+                calls.push({ kind: "request", method: method, path: p, body: body });
+                if (method === "PATCH") {
+                    if (answer === "offline") {
+                        throw new Error("offline");
+                    }
+                    if (answer != null && answer.ok === false) {
+                        return answer;
+                    }
+                    const id = decodeURIComponent(String(p).slice("local:/api/session/".length));
+                    const found = store.find(function (s) { return s.id === id; });
+                    if (found != null) {
+                        if (body && body.archived === false) {
+                            delete found.time.archived;
+                        } else if (body && body.archived === true) {
+                            found.time.archived = 1765000000000;
+                        }
+                    }
+                    return answer || { ok: true, status: 204, json: null };
+                }
+                if (String(p).indexOf("/api/project") === 0) {
+                    return { ok: true, status: 200, json: [] };
+                }
+                // Exact-target GET /api/session/{sessionID} answers the documented v2.6.7 envelope
+                // `{ data: Session.Info }`; the retry readback depends on this shape.
+                if (String(p).indexOf("local:/api/session/") === 0) {
+                    const id = decodeURIComponent(String(p).slice("local:/api/session/".length));
+                    const found = store.find(function (s) { return s.id === id; });
+                    if (found == null) {
+                        return { ok: false, status: 404, json: null };
+                    }
+                    return { ok: true, status: 200, json: { data: copySession(found) } };
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    json: { data: store.map(copySession), cursor: { next: null } },
+                };
+            },
+        },
+    };
+}
+
+// The entry, registered against a stateful server: an open dialog, its spec, and the server.
+async function openAgainst(make) {
+    const made = fakeCtx([]);
+    // Replace the queued Server with the stateful one before the entry reads its services.
+    const realGetService = made.ctx.GetService;
+    made.ctx.GetService = function (name) {
+        if (name === "Server") {
+            return make.server;
+        }
+        return realGetService(name);
+    };
+    const register = require(path.join(PLUGIN, "history-entry.js"));
+    register(made.ctx);
+    const command = made.calls.find(function (c) { return c.kind === "AddCommand"; }).spec;
+    command.run();
+    await tick();
+    await tick();
+    const spec = made.calls.find(function (c) { return c.kind === "AddDialog"; }).spec;
+    return Object.assign({ spec: spec, command: command }, made);
+}
+
+function archivedAndActive() {
+    return [
+        { id: "ses_live", title: "Live work", projectID: "prj_a", time: { created: 1, updated: NOW - 3600000 }, location: { directory: "/work/alpha" } },
+        { id: "ses_arch", title: "Archived work", projectID: "prj_b", time: { created: 1, updated: NOW - 7200000, archived: NOW - 3600000 }, location: { directory: "/work/beta" } },
+    ];
+}
+
+test("Unarchive sends the documented PATCH and the row becomes active at once", async function () {
+    const make = statefulServer(archivedAndActive());
+    const made = await openAgainst(make);
+    let tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_live", "ses_arch"]);
+    assert.ok(byKey(tree, "history-unarchive-ses_arch"));
+    assert.equal(byKey(tree, "history-unarchive-ses_live"), undefined);
+
+    byKey(tree, "history-unarchive-ses_arch").props.onPress();
+    await tick();
+    await tick();
+
+    // Exactly one write, of the agreed shape: the app's own server, that session, archived false.
+    const writes = make.calls.filter(function (c) { return c.method === "PATCH"; });
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].path, "local:/api/session/ses_arch");
+    assert.deepEqual(writes[0].body, { archived: false });
+    // No tab opened: the button is not the row.
+    assert.equal(made.calls.some(function (c) { return c.kind === "tab.open"; }), false);
+
+    // The row is still listed, now active, with no Unarchive button left.
+    tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_live", "ses_arch"]);
+    assert.equal(byKey(tree, "history-unarchive-ses_arch"), undefined);
+    const rowFrame = byKey(tree, "history-row-ses_arch");
+    assert.match(rowFrame.props.label, /history\.status\.active/);
+    assert.doesNotMatch(rowFrame.props.label, /history\.status\.archived/);
+});
+
+test("the refresh after a restore reads the server's own answer, which now says active", async function () {
+    const make = statefulServer(archivedAndActive());
+    const made = await openAgainst(make);
+    byKey(made.spec.render(view(), {}), "history-unarchive-ses_arch").props.onPress();
+    await tick();
+    await tick();
+
+    // Close and reopen: a fresh walk of the same server, which the PATCH really changed.
+    made.command.run();
+    made.command.run();
+    await tick();
+    await tick();
+    const tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_live", "ses_arch"]);
+    assert.equal(byKey(tree, "history-unarchive-ses_arch"), undefined);
+    assert.match(byKey(tree, "history-row-ses_arch").props.label, /history\.status\.active/);
+});
+
+test("the Archived filter empties as rows are restored, with no extra read", async function () {
+    const make = statefulServer(archivedAndActive());
+    const made = await openAgainst(make);
+    let tree = made.spec.render(view(), {});
+    byKey(tree, "session-history-status").props.onChange({ value: "archived" });
+    tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_arch"]);
+    const reads = make.calls.filter(function (c) { return c.method === "GET"; }).length;
+
+    byKey(tree, "history-unarchive-ses_arch").props.onPress();
+    await tick();
+    await tick();
+    tree = made.spec.render(view(), {});
+    // The restored row leaves the Archived view, and its live empty state is named plainly.
+    assert.deepEqual(historyRowIds(tree), []);
+    assert.equal(texts(tree).includes("history.empty.archived"), true);
+    // The write is not a read: the loaded pages still stand.
+    assert.equal(make.calls.filter(function (c) { return c.method === "GET"; }).length, reads);
+
+    // Active now holds both, and the restored one needs no button.
+    byKey(tree, "session-history-status").props.onChange({ value: "active" });
+    tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_live", "ses_arch"]);
+    assert.equal(byKey(tree, "history-unarchive-ses_arch"), undefined);
+});
+
+test("a refused restore keeps the row archived and shows an error toast whose Retry works", async function () {
+    const make = statefulServer(archivedAndActive(), { ok: false, status: 503 });
+    const made = await openAgainst(make);
+    let tree = made.spec.render(view(), {});
+    byKey(tree, "history-unarchive-ses_arch").props.onPress();
+    await tick();
+    await tick();
+
+    // The row is exactly as it was, still offering Unarchive.
+    tree = made.spec.render(view(), {});
+    assert.ok(byKey(tree, "history-unarchive-ses_arch"));
+    assert.match(byKey(tree, "history-row-ses_arch").props.label, /history\.status\.archived/);
+
+    // One safe error toast names only the catalog's own classification: never the raw status,
+    // response body or exception text.
+    assert.equal(made.toasts.length, 1);
+    const toast = made.toasts[0];
+    assert.equal(toast.variant, "error");
+    assert.equal(toast.title, "history.unarchive.failed");
+    assert.equal(toast.description, "history.restoreUnknown");
+    assert.equal(String(toast.description).includes("503"), false);
+    // It offers Retry, so the failure is reachable again without hunting for the row.
+    assert.equal(Array.isArray(toast.actions), true);
+    assert.equal(toast.actions.length, 1);
+    assert.equal(toast.actions[0].label, "history.retry");
+
+    // Retry is the user's own press: it re-reads the exact local target before writing, and the
+    // server now accepts that same session's restore.
+    make.server.RequestAsync = (function (inner) {
+        return async function (method, p, body) {
+            if (method === "PATCH") {
+                make.calls.push({ kind: "request", method: method, path: p, body: body });
+                const id = decodeURIComponent(String(p).slice("local:/api/session/".length));
+                const found = make.store.find(function (s) { return s.id === id; });
+                if (found != null) {
+                    delete found.time.archived;
+                }
+                return { ok: true, status: 204, json: null };
+            }
+            return inner(method, p, body);
+        };
+    })(make.server.RequestAsync);
+    const beforeRetry = make.calls.length;
+    toast.actions[0].run();
+    await tick();
+    await tick();
+    const retried = make.calls.slice(beforeRetry).filter(function (c) { return c.kind === "request"; });
+    assert.deepEqual(retried.map(function (c) { return c.method; }), ["GET", "PATCH"]);
+    assert.equal(retried[0].path, "local:/api/session/ses_arch");
+    assert.equal(retried[1].path, "local:/api/session/ses_arch");
+    assert.deepEqual(retried[1].body, { archived: false });
+    tree = made.spec.render(view(), {});
+    assert.equal(byKey(tree, "history-unarchive-ses_arch"), undefined);
+    assert.match(byKey(tree, "history-row-ses_arch").props.label, /history\.status\.active/);
+});
+
+test("a restore that fails on transport says the safe generic message and offers Retry", async function () {
+    const make = statefulServer(archivedAndActive(), "offline");
+    const made = await openAgainst(make);
+    byKey(made.spec.render(view(), {}), "history-unarchive-ses_arch").props.onPress();
+    await tick();
+    await tick();
+    assert.equal(made.toasts.length, 1);
+    // No raw exception text leaks: the safe classification is the catalog's own message.
+    assert.equal(made.toasts[0].title, "history.unarchive.failed");
+    assert.equal(made.toasts[0].description, "history.restoreUnknown");
+    assert.equal(String(made.toasts[0].description).includes("offline"), false);
+    assert.equal(made.toasts[0].actions[0].label, "history.retry");
+});
+
+test("an ordinary (active) history keeps its old shape: no Unarchive anywhere and no write", async function () {
+    const make = statefulServer([
+        { id: "ses_a", title: "One", projectID: "prj_a", time: { created: 1, updated: NOW - 3600000 }, location: { directory: "/work/alpha" } },
+        { id: "ses_b", title: "Two", projectID: "prj_a", time: { created: 1, updated: NOW - 7200000 }, location: { directory: "/work/alpha" } },
+    ]);
+    const made = await openAgainst(make);
+    const tree = made.spec.render(view(), {});
+    assert.deepEqual(historyRowIds(tree), ["ses_a", "ses_b"]);
+    assert.equal(all(tree).some(function (n) { return String(n.props && n.props.key || "").indexOf("history-unarchive-") === 0; }), false);
+    assert.equal(make.calls.some(function (c) { return c.method !== "GET"; }), false);
+    // Both rows keep their complete old structure: the lit fill plus two lines.
+    const rowFrame = byKey(tree, "history-row-ses_a");
+    assert.equal(rowFrame.props.role, "button");
+    assert.deepEqual(rowFrame.children.map(function (n) { return n.kind; }), ["box", "row", "row"]);
+});
+
+test("while the write runs the button shows the host's loader and takes no second press", async function () {
+    let release;
+    const made = fakeCtx([]);
+    const live = archivedAndActive();
+    let pending = null;
+    const stateful = statefulServer(live);
+    const inner = stateful.server.RequestAsync;
+    stateful.server.RequestAsync = function (method, p, body) {
+        if (method === "PATCH") {
+            stateful.calls.push({ kind: "request", method: method, path: p, body: body });
+            return new Promise(function (resolve) { pending = resolve; });
+        }
+        return inner(method, p, body);
+    };
+    const realGetService = made.ctx.GetService;
+    made.ctx.GetService = function (name) {
+        return name === "Server" ? stateful.server : realGetService(name);
+    };
+    require(path.join(PLUGIN, "history-entry.js"))(made.ctx);
+    made.calls.find(function (c) { return c.kind === "AddCommand"; }).spec.run();
+    await tick();
+    await tick();
+    const spec = made.calls.find(function (c) { return c.kind === "AddDialog"; }).spec;
+
+    byKey(spec.render(view(), {}), "history-unarchive-ses_arch").props.onPress();
+    await tick();
+    // Mid-write: loading, disabled, and still archived in the row's words.
+    let tree = spec.render(view(), {});
+    const busy = byKey(tree, "history-unarchive-ses_arch");
+    assert.equal(busy.props.loading, true);
+    assert.match(byKey(tree, "history-row-ses_arch").props.label, /history\.status\.archived/);
+    // A second press while it runs sends nothing.
+    busy.props.onPress();
+    await tick();
+    assert.equal(stateful.calls.filter(function (c) { return c.method === "PATCH"; }).length, 1);
+
+    pending({ ok: true, status: 204, json: null });
+    await tick();
+    await tick();
+    tree = spec.render(view(), {});
+    assert.equal(byKey(tree, "history-unarchive-ses_arch"), undefined);
+    assert.match(byKey(tree, "history-row-ses_arch").props.label, /history\.status\.active/);
+});
+
+test("the retry toast's Retry restores again, and no other surface writes", async function () {
+    const make = statefulServer(archivedAndActive(), { ok: false, status: 500 });
+    const made = await openAgainst(make);
+    byKey(made.spec.render(view(), {}), "history-unarchive-ses_arch").props.onPress();
+    await tick();
+    await tick();
+    const before = make.calls.filter(function (c) { return c.method === "PATCH"; }).length;
+    assert.equal(before, 1);
+
+    // A press on an active row is not a write; only the archived row ever offers the button.
+    const tree = made.spec.render(view(), {});
+    assert.equal(byKey(tree, "history-unarchive-ses_live"), undefined);
+    // Retry re-reads the exact local target before answering that same session once more.
+    make.store.find(function (s) { return s.id === "ses_arch"; }).time.archived = 1765000000000;
+    const beforeRetry = make.calls.length;
+    made.toasts[0].actions[0].run();
+    await tick();
+    await tick();
+    const retried = make.calls.slice(beforeRetry).filter(function (c) { return c.kind === "request"; });
+    assert.deepEqual(retried.map(function (c) { return c.method; }), ["GET", "PATCH"]);
+    assert.equal(retried[0].path, "local:/api/session/ses_arch");
+    assert.equal(retried[1].path, "local:/api/session/ses_arch");
+    assert.equal(make.calls.filter(function (c) { return c.method === "PATCH"; }).length, before + 1);
+});
+
+test("after a restore the keyboard lands on a row that is still drawn, or the search field", async function () {
+    // The restored row stays listed: the keyboard goes back to it, now an active row.
+    const stays = await openAgainst(statefulServer(archivedAndActive()));
+    stays.calls.length = 0;
+    byKey(stays.spec.render(view(), {}), "history-unarchive-ses_arch").props.onPress();
+    await tick();
+    await tick();
+    await tick();
+    assert.deepEqual(focusKeys(stays.calls), ["history-row-ses_arch"]);
+
+    // In the Archived view the restored row vanishes: the keyboard goes to the row still shown.
+    const leaves = await openAgainst(statefulServer(archivedAndActive()));
+    let tree = leaves.spec.render(view(), {});
+    byKey(tree, "session-history-status").props.onChange({ value: "archived" });
+    tree = leaves.spec.render(view(), {});
+    leaves.calls.length = 0;
+    byKey(tree, "history-unarchive-ses_arch").props.onPress();
+    await tick();
+    await tick();
+    await tick();
+    // In the Archived view the restored row vanishes and nothing else matches, so the keyboard
+    // returns to the search field rather than to a row that is no longer drawn.
+    assert.deepEqual(focusKeys(leaves.calls), ["session-history-search"]);
+});
+
+test("a refused restore leaves the keyboard where it was: no focus is moved by a failed write", async function () {
+    const made = await openAgainst(statefulServer(archivedAndActive(), { ok: false, status: 500 }));
+    made.calls.length = 0;
+    byKey(made.spec.render(view(), {}), "history-unarchive-ses_arch").props.onPress();
+    await tick();
+    await tick();
+    await tick();
+    assert.deepEqual(focusKeys(made.calls), []);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Project picker: what the reader sees first
+
+function petvetoraOptions() {
+    return [
+        { value: "dir:/p/PetVetora/contact-sheets", label: "contact-sheets", paths: ["/p/PetVetora/contact-sheets"] },
+        { value: "dir:/p/PetVetora/latest", label: "latest", paths: ["/p/PetVetora/latest"] },
+        { value: "dir:/p/PetVetora/out", label: "out", paths: ["/p/PetVetora/out"] },
+        { value: "project:prj_pet", label: "PetVetora", paths: ["/p/PetVetora"] },
+        { value: "dir:/p/PetVetora/related-names", label: "related-names", paths: ["/p/PetVetora/related-names"] },
+        { value: "dir:/p/PetVetora/shots", label: "shots", paths: ["/p/PetVetora/shots"] },
+    ];
+}
+
+test("the typed project is the first row, ahead of the folders that merely contain its name", function () {
+    const tree = viewModule.renderProject(view(), projectEnv({
+        query: "petvetora",
+        projects: petvetoraOptions(),
+    }));
+    // All projects stays pinned at the top; the project itself is the first match after it.
+    assert.deepEqual(projectRowKeys(tree), [
+        "session-history-project-project:prj_pet",
+        "session-history-project-dir:/p/PetVetora/contact-sheets",
+        "session-history-project-dir:/p/PetVetora/latest",
+        "session-history-project-dir:/p/PetVetora/out",
+        "session-history-project-dir:/p/PetVetora/related-names",
+        "session-history-project-dir:/p/PetVetora/shots",
+    ]);
+    // ArrowDown lands on that first match, not on a subfolder.
+    assert.equal(byKey(tree, "session-history-project-search").props.focusDown, "session-history-project-project:prj_pet");
+});
+
+test("the scroller is keyed by its query, so a retype starts at the top", function () {
+    const options = petvetoraOptions();
+    const typed = projectList(viewModule.renderProject(view(), projectEnv({ query: "petvetora", projects: options })));
+    const typedAgain = projectList(viewModule.renderProject(view(), projectEnv({ query: "petvetora", projects: options })));
+    // The same query keeps its scroller (its own offset and rows) across redraws.
+    assert.equal(typed.props.key, typedAgain.props.key);
+    // A different query is a different scroller: no inherited offset can hide the new first row.
+    const narrowed = projectList(viewModule.renderProject(view(), projectEnv({ query: "pet", projects: options })));
+    assert.notEqual(narrowed.props.key, typed.props.key);
+    const cleared = projectList(viewModule.renderProject(view(), projectEnv({ query: "", projects: options })));
+    assert.notEqual(cleared.props.key, typed.props.key);
+    assert.notEqual(cleared.props.key, narrowed.props.key);
+});
+
+test("clearing and retyping never changes the applied project, only what the picker lists", function () {
+    const options = petvetoraOptions();
+    for (const query of ["", "petvetora", "sho", "zzz", "  PetVetora  "]) {
+        const picks = [];
+        const tree = viewModule.renderProject(view(), projectEnv({
+            query: query,
+            projects: options,
+            project: "project:prj_pet",
+            pickProject: function (value) { picks.push(value); },
+        }));
+        // The applied project is untouched by the picker's text, and still marked when it lists.
+        const own = byKey(tree, "session-history-project-project:prj_pet");
+        if (own != null) {
+            assert.equal(own.props.fill, "surface-3", query);
+        }
+        assert.deepEqual(picks, [], query);
+        // All projects is always offered, whatever the query.
+        assert.ok(byKey(tree, "session-history-project-all"), query);
+    }
+});
+
+test("a folder-only match is still listed and reachable, just after the label matches", function () {
+    const options = petvetoraOptions().concat([
+        { value: "dir:/srv/pet", label: "archive", paths: ["/srv/pet"] },
+    ]);
+    const tree = viewModule.renderProject(view(), projectEnv({ query: "petvetora", projects: options }));
+    assert.deepEqual(projectRowKeys(tree), [
+        "session-history-project-project:prj_pet",
+        "session-history-project-dir:/p/PetVetora/contact-sheets",
+        "session-history-project-dir:/p/PetVetora/latest",
+        "session-history-project-dir:/p/PetVetora/out",
+        "session-history-project-dir:/p/PetVetora/related-names",
+        "session-history-project-dir:/p/PetVetora/shots",
+    ]);
+    // The folder-only option matches its own query, and its press hands that value over.
+    const picks = [];
+    const folder = viewModule.renderProject(view(), projectEnv({
+        query: "/srv/pet",
+        projects: options,
+        pickProject: function (value) { picks.push(value); },
+    }));
+    assert.deepEqual(projectRowKeys(folder), ["session-history-project-dir:/srv/pet"]);
+    byKey(folder, "session-history-project-dir:/srv/pet").props.onPress();
+    assert.deepEqual(picks, ["dir:/srv/pet"]);
+});
+
+test("while one session's restore runs, the other rows' buttons take no press", function () {
+    const restored = [];
+    const tree = viewModule.render(view(), envFor({
+        rows: [rowData("arch", { archived: true }), rowData("other", { archived: true })],
+        restoring: "arch",
+        restore: function (item) { restored.push(item.id); },
+    }));
+    // The busy row's own button shows the loader.
+    assert.equal(byKey(tree, "history-unarchive-arch").props.loading, true);
+    // The rest are inert rather than clickable-but-ignored: one write at a time, visibly. The host
+    // honours `disabled` (a direct handler call here bypasses it), and the controller refuses a
+    // second write on its own, which its own tests prove.
+    const other = byKey(tree, "history-unarchive-other");
+    assert.equal(other.props.disabled, true);
+    assert.equal(other.props.loading, false);
+    assert.deepEqual(restored, []);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Inbox: archived pending navigation and partial coverage
+
+function inboxI18n() {
+    return {
+        T: function (key, args) {
+            if (args == null) {
+                return key;
+            }
+            return key.replace(/\{\{(\w+)\}\}/g, function (_m, name) {
+                return String(args[name]);
+            });
+        },
+    };
+}
+
+function inboxEntry(id, over) {
+    return Object.assign({
+        session: { id: id, serverId: "local", title: "Session " + id, directory: "/work/alpha" },
+        status: "approval",
+        since: NOW - 3600000,
+        unread: false,
+        blocked: { kind: "permission", id: "perm_" + id, sessionId: id, text: "Run a command", input: ["command: ls"] },
+    }, over || {});
+}
+
+function inboxEnv(over) {
+    return Object.assign({
+        I18n: inboxI18n(),
+        sections: { needs: [], archivedPending: [], working: [], recent: [] },
+        now: NOW,
+        query: "",
+        filter: { Version: function () { return 0; } },
+        hovered: null,
+        sidebar: false,
+        partial: false,
+        open: function () {},
+        hover: function () {},
+        hoverList: function () {},
+        hoverCard: function () {},
+        dismiss: function () {},
+        answers: [],
+        tab: function () { return 1; },
+        setTab: function () {},
+        advance: function () {},
+        answered: function () { return false; },
+        typedIndex: function () { return 1; },
+        cardTop: function (_k, top) { return top; },
+        focusAnswer: function () {},
+        keepFocus: function () {},
+        enterCard: function () {},
+        leaveCard: function () {},
+        draft: function () { return { picks: {}, typed: {} }; },
+        answer: function () { return null; },
+        sending: { kind: null, id: null, choice: null },
+        pick: function () {},
+        submit: function () {},
+        decide: function () {},
+    }, over || {});
+}
+
+function groupKeys(tree) {
+    return all(tree)
+        .filter(function (n) { return n.props && /^group-/.test(String(n.props.key || "")); })
+        .map(function (n) { return n.props.key; });
+}
+
+test("Inbox puts archived pending owners after needs, navigation-only with no hover or reply card", function () {
+    const opened = [];
+    const entered = [];
+    const hovered = [];
+    const need = inboxEntry("need");
+    const arch = inboxEntry("arch", {
+        status: "input",
+        blocked: {
+            kind: "question",
+            id: "q_arch",
+            sessionId: "arch",
+            title: "Confirm",
+            text: "Which branch?",
+            fields: [{ key: "f1", title: "Confirm", description: "Which branch?", kind: "text", options: [], custom: false, required: false }],
+        },
+    });
+    const working = inboxEntry("work", { status: "working", blocked: null });
+    const recent = inboxEntry("recent", { status: "idle", blocked: null });
+    const env = inboxEnv({
+        sections: { needs: [need], archivedPending: [arch], working: [working], recent: [recent] },
+        open: function (e) { opened.push(e.session.id); },
+        hover: function (e) { hovered.push(e.session.id); },
+        enterCard: function (e) { entered.push(e.session.id); },
+    });
+    const tree = inboxViewModule.render(view(), env);
+
+    // Archived pending sits after Catch up (needs), before Working and Recent.
+    assert.deepEqual(groupKeys(tree), ["group-catchup", "group-archivedPending", "group-working", "group-recent"]);
+    assert.equal(texts(tree).includes("section.archivedPending"), true);
+    assert.equal(texts(tree).includes("inbox.archivedPending.note"), true);
+
+    // The archived pending row is normal-shaped, opens its owner session, and has no hover or
+    // ArrowLeft reply path.
+    const archRow = byKey(tree, "row-local:arch");
+    assert.ok(archRow);
+    assert.equal(archRow.props.role, "button");
+    assert.equal(archRow.props.onHover, undefined);
+    assert.equal(archRow.props.keys, undefined);
+    assert.equal(archRow.props.onKey, undefined);
+    assert.match(archRow.props.label, /Session arch/);
+    assert.match(archRow.props.label, /waiting\.answer/);
+    assert.match(archRow.props.label, /section\.archivedPending/);
+    archRow.props.onPress();
+    assert.deepEqual(opened, ["arch"]);
+    assert.deepEqual(hovered, []);
+    assert.deepEqual(entered, []);
+
+    // A normal blocked row keeps its hover reply path and ArrowLeft entry.
+    const needRow = byKey(tree, "row-local:need");
+    assert.equal(typeof needRow.props.onHover, "function");
+    assert.deepEqual(needRow.props.keys, ["ArrowLeft"]);
+    needRow.props.onKey();
+    assert.deepEqual(entered, ["need"]);
+    needRow.props.onHover({ entered: true });
+    assert.deepEqual(hovered, ["need"]);
+
+    // Keyboard structure and the filter field stay intact.
+    const list = byKey(tree, "inbox-pill-list");
+    assert.equal(list.props.role, "list");
+    assert.equal(list.props.focusGroup, true);
+    assert.deepEqual(byKey(tree, "inbox-pill-filter").props.keys, ["ArrowDown", "ArrowUp"]);
+
+    // Even if an old hover selection names the archived owner, no reply card is drawn for it.
+    const noCard = inboxViewModule.render(view(), inboxEnv({
+        sections: { needs: [], archivedPending: [arch], working: [], recent: [] },
+        hovered: "local:arch",
+    }));
+    assert.equal(byKey(noCard, "inbox-pill-hover"), undefined);
+});
+
+test("Inbox filters the archived pending group like the others and omits it when empty", function () {
+    const arch = inboxEntry("arch", { session: { id: "arch", serverId: "local", title: "Archive migration", directory: "/work/alpha" } });
+    const recent = inboxEntry("recent", { status: "idle", blocked: null, session: { id: "recent", serverId: "local", title: "Current work", directory: "/work/beta" } });
+    const matching = inboxViewModule.render(view(), inboxEnv({
+        sections: { needs: [], archivedPending: [arch], working: [], recent: [recent] },
+        query: "migration",
+    }));
+    assert.deepEqual(groupKeys(matching), ["group-archivedPending"]);
+    assert.ok(byKey(matching, "row-local:arch"));
+    assert.equal(byKey(matching, "row-local:recent"), undefined);
+
+    const none = inboxViewModule.render(view(), inboxEnv({
+        sections: { needs: [], archivedPending: [], working: [], recent: [recent] },
+    }));
+    assert.deepEqual(groupKeys(none), ["group-recent"]);
+    assert.equal(texts(none).includes("section.archivedPending"), false);
+    assert.equal(texts(none).includes("inbox.archivedPending.note"), false);
+});
+
+test("Inbox shows partial coverage honestly and always keeps the concise Hide/Mute help", function () {
+    const arch = inboxEntry("arch");
+    const rows = inboxViewModule.render(view(), inboxEnv({
+        sections: { needs: [], archivedPending: [arch], working: [], recent: [] },
+        partial: true,
+    }));
+    const note = byKey(rows, "inbox-partial");
+    assert.ok(note);
+    assert.equal(note.props.role, "status");
+    assert.equal(texts(rows).includes("inbox.partial"), true);
+    assert.ok(byKey(rows, "row-local:arch"));
+    assert.deepEqual(groupKeys(rows), ["group-archivedPending"]);
+
+    const full = inboxViewModule.render(view(), inboxEnv({
+        sections: { needs: [], archivedPending: [arch], working: [], recent: [] },
+        partial: false,
+    }));
+    assert.equal(byKey(full, "inbox-partial"), undefined);
+    assert.equal(texts(full).includes("inbox.partial"), false);
+
+    // Concise native Hide/Mute help is present whether or not rows or a partial note show.
+    for (const tree of [rows, full, inboxViewModule.render(view(), inboxEnv({ sections: {} }))]) {
+        const help = byKey(tree, "inbox-hide-help");
+        assert.ok(help);
+        assert.equal(texts(tree).includes("inbox.hideHelp"), true);
+    }
+
+    // No Hide substitute, Snooze, Archive or Delete action is added to the Inbox tree.
+    const buttons = all(full).filter(function (n) { return n.kind === "button"; });
+    for (const b of buttons) {
+        assert.doesNotMatch(String(b.props.key || ""), /snooze|delete|archive|hide-session|mute/i);
+    }
+});
+
+test("History header More overflow reaches Archived recovery with a filter return path and explicit restore", function () {
+    const picks = [];
+    const restored = [];
+    const opened = [];
+    const rows = [rowData("live"), rowData("arch", { archived: true, title: "Archived report" })];
+    const projects = [{ value: "project:prj_b", label: "Beta" }];
+    const base = {
+        project: "project:prj_b",
+        days: 7,
+        status: "active",
+        projects: projects,
+        rows: [rows[0]],
+        setStatus: function (v) { picks.push(v); },
+        restore: function (item) { restored.push(item.id); },
+        open: function (item) { opened.push(item.id); },
+    };
+    let tree = viewModule.render(view(), envFor(base));
+    const more = byKey(tree, "session-history-overflow");
+    assert.ok(more);
+    assert.equal(more.kind, "select");
+    assert.equal(more.props.label, "history.more.label");
+    assert.equal(more.props.placeholder, "history.more.placeholder");
+    assert.equal(typeof more.props.w, "number");
+    assert.equal(more.props.value, "");
+    assert.deepEqual(more.props.options.map(function (o) { return o.value; }), ["archived"]);
+    assert.equal(more.props.options[0].label, "history.more.archived");
+
+    // It lives in the header toolbar as a native select, with no primary tab strip added.
+    const toolbar = parentOf(tree, more);
+    assert.equal(toolbar.kind, "row");
+    assert.equal(toolbar.children[toolbar.children.length - 1], more);
+    assert.equal(all(tree).some(function (n) { return n.props && (n.props.role === "tab" || n.props.role === "tablist"); }), false);
+
+    // The primary Status filter stays All / Not archived / Archived, with the current pick shown.
+    const statusBefore = byKey(tree, "session-history-status");
+    assert.deepEqual(statusBefore.props.options.map(function (o) { return o.value; }), ["all", "active", "archived"]);
+    assert.equal(statusBefore.props.value, "active");
+
+    // Overflow reaches Archived recovery through the existing setStatus contract.
+    more.props.onChange({ value: "archived" });
+    assert.deepEqual(picks, ["archived"]);
+
+    // The controller applies the Archived filter; project, span and the status return path stay.
+    tree = viewModule.render(view(), envFor(Object.assign({}, base, { status: "archived", rows: [rows[1]] })));
+    assert.equal(byKey(tree, "session-history-status").props.value, "archived");
+    assert.equal(byKey(tree, "session-history-project-trigger").props.label, "history.project.trigger");
+    assert.equal(byKey(tree, "session-history-time").props.value, "7");
+    assert.deepEqual(historyRowIds(tree), ["arch"]);
+    assert.equal(texts(tree).includes("history.statusWindow"), true);
+
+    // Archived recovery still requires the row's own explicit Unarchive press, never a row open.
+    const unarchive = byKey(tree, "history-unarchive-arch");
+    assert.ok(unarchive);
+    unarchive.props.onPress();
+    assert.deepEqual(restored, ["arch"]);
+    assert.deepEqual(opened, []);
+
+    // Current filter return path: the Status select returns to the prior filter and row list, and
+    // the More overflow stays available for another jump.
+    byKey(tree, "session-history-status").props.onChange({ value: "active" });
+    assert.deepEqual(picks, ["archived", "active"]);
+    tree = viewModule.render(view(), envFor(Object.assign({}, base, { status: "active", rows: [rows[0]] })));
+    assert.equal(byKey(tree, "session-history-status").props.value, "active");
+    assert.deepEqual(historyRowIds(tree), ["live"]);
+    assert.equal(byKey(tree, "history-unarchive-live"), undefined);
+    assert.ok(byKey(tree, "session-history-overflow"));
+});
+
+// ---------------------------------------------------------------------------------------------
+// Native recovery UX: active/stale/refresh, Hide/Mute help and archive wording
+
+test("Refresh is explicit in the ready dialog and its running state keeps rows and selection", function () {
+    let calls = 0;
+    const rows = [rowData("a"), rowData("arch", { archived: true })];
+    const refresh = function () { calls += 1; };
+    const tree = viewModule.render(view(), envFor({ rows: rows, status: "archived", refresh: refresh }));
+    const button = byKey(tree, "session-history-refresh");
+    assert.ok(button);
+    assert.equal(button.props.text, "history.refresh");
+    assert.equal(button.props.loading, false);
+    assert.equal(button.props.variant, "ghost");
+    assert.equal(button.props.size, "small");
+    button.props.onPress();
+    assert.equal(calls, 1);
+
+    // While refreshing: the button shows the host's loader and takes no second press; the rows,
+    // their keys and the applied filter stay exactly where they were.
+    const before = historyRowIds(tree);
+    const refreshing = viewModule.render(view(), envFor({ rows: rows, status: "archived", refreshing: true, refresh: refresh }));
+    const busy = byKey(refreshing, "session-history-refresh");
+    assert.equal(busy.props.loading, true);
+    assert.equal(busy.props.label, "history.refreshing");
+    busy.props.onPress();
+    assert.equal(calls, 1);
+    assert.equal(footerTexts(refreshing).includes("history.refreshing"), true);
+    assert.deepEqual(historyRowIds(refreshing), before);
+    assert.equal(byKey(refreshing, "session-history-status").props.value, "archived");
+    assert.ok(byKey(refreshing, "history-unarchive-arch"));
+
+    // Refresh belongs to the ready dialog's footer; initial loading and error have their own state.
+    assert.equal(byKey(viewModule.render(view(), envFor({ phase: "loading" })), "session-history-refresh"), undefined);
+    assert.equal(byKey(viewModule.render(view(), envFor({ phase: "error", failed: "list" })), "session-history-refresh"), undefined);
+});
+
+test("a stale snapshot says so without hiding rows or pretending to be complete", function () {
+    const rows = [rowData("a"), rowData("arch", { archived: true })];
+    const stale = viewModule.render(view(), envFor({ rows: rows, stale: true }));
+    const note = byKey(stale, "session-history-stale");
+    assert.ok(note);
+    assert.equal(texts(stale).includes("history.stale"), true);
+    assert.equal(all(stale).some(function (n) { return n.kind === "text" && n.props.text === "history.stale" && n.props.role === "status"; }), true);
+    assert.deepEqual(historyRowIds(stale), ["a", "arch"]);
+    assert.equal(byKey(stale, "session-history-refresh").props.loading, false);
+
+    const fresh = viewModule.render(view(), envFor({ rows: rows, stale: false }));
+    assert.equal(byKey(fresh, "session-history-stale"), undefined);
+    assert.equal(texts(fresh).includes("history.stale"), false);
+});
+
+test("History names All, Not archived and Archived clearly and draws the concise Hide/Mute help", function () {
+    const I18n = recordingI18n();
+    const tree = viewModule.render(view(), envFor({ I18n: I18n, status: "active", rows: [rowData("a")] }));
+    const select = byKey(tree, "session-history-status");
+    assert.deepEqual(select.props.options.map(function (o) { return o.value; }), ["all", "active", "archived"]);
+    assert.deepEqual(select.props.options.map(function (o) { return o.label; }), [
+        "history.filter.allStatuses",
+        "history.status.active",
+        "history.status.archived",
+    ]);
+    assert.equal(select.props.value, "active");
+    // The active filter is stated in the footer as well, so the narrowed list is never a surprise.
+    assert.equal(I18n.said.find(function (c) { return c.key === "history.statusWindow"; }).args.status, "history.status.active");
+    // Hide/Mute help and recovery guidance are always present, in every phase.
+    for (const phase of ["ready", "loading", "error"]) {
+        const drawn = viewModule.render(view(), envFor({ phase: phase }));
+        assert.equal(texts(drawn).includes("history.hideHelp"), true, phase);
+        assert.equal(texts(drawn).includes("history.recoveryHelp"), true, phase);
+        assert.equal(texts(drawn).includes("history.scope"), true, phase);
+    }
+});
+
+test("archived recovery keeps bounded row text, stable keyboard and no substitute actions", function () {
+    const longTitle = "Quarterly planning notes for the release candidate and follow-ups";
+    const rows = [rowData("arch", { archived: true, title: longTitle }), rowData("live")];
+    const tree = viewModule.render(view(), envFor({ rows: rows }));
+    const row = byKey(tree, "history-row-arch");
+    assert.equal(row.props.role, "button");
+    assert.deepEqual(row.props.keys, ["ArrowDown", "ArrowUp", "Home", "End"]);
+    // Overflow stays bounded: text truncates and shrinks, the action chip never does, and the
+    // row's accessible label still names the whole title and archive state.
+    const titleNode = all(row).find(function (n) { return n.kind === "text" && n.props.text === longTitle; });
+    assert.ok(titleNode);
+    assert.equal(titleNode.props.truncate, true);
+    assert.equal(titleNode.props.shrink, true);
+    assert.equal(titleNode.props.minW, 0);
+    assert.match(row.props.label, /Quarterly planning notes/);
+    assert.match(row.props.label, /history\.status\.archived/);
+    const badge = all(row).find(function (n) { return n.kind === "text" && n.props.text === "history.status.archived"; });
+    assert.equal(badge.props.noWrap, true);
+
+    // Unarchive is only on the archived row and is never nested inside the row; Refresh lives in
+    // the footer and More in the header, not in either row.
+    const buttonKeys = all(tree).filter(function (n) { return n.kind === "button"; }).map(function (n) { return n.props.key; });
+    assert.deepEqual(buttonKeys, ["history-unarchive-arch", "session-history-refresh"]);
+    assert.equal(row.children.some(function (n) { return n.props && n.props.key === "session-history-refresh"; }), false);
+    assert.equal(byKey(tree, "history-unarchive-live"), undefined);
+    const chip = byKey(tree, "history-unarchive-chip-arch");
+    assert.equal(chip.props.shrink, false);
+    const button = byKey(tree, "history-unarchive-arch");
+    assert.equal(parentOf(tree, button), chip);
+    assert.equal(button.props.label, "history.unarchive.label");
+
+    // No Hide substitute, Snooze, Archive or Delete action is offered by a button or an overflow
+    // option (the help text may name Hide/Mute, but no control acts on them).
+    for (const node of all(tree)) {
+        if (node.kind === "button") {
+            assert.doesNotMatch(String(node.props.key || "") + " " + String(node.props.text || ""), /snooze|delete|\bhide\b|\bmute\b|^(?!.*unarchive).*archive/i);
+        }
+        if (node.kind === "select" && node.props.key === "session-history-overflow") {
+            for (const option of node.props.options) {
+                assert.doesNotMatch(String(option.value) + " " + String(option.label), /snooze|delete|\bhide\b|\bmute\b/i);
+            }
+        }
+    }
+
+    // The stale/refreshing redraws keep the same row keys, order and keyboard keys (focus by id).
+    for (const state of [{ stale: true }, { refreshing: true }]) {
+        const again = viewModule.render(view(), envFor(Object.assign({ rows: rows }, state)));
+        assert.deepEqual(historyRowIds(again), ["arch", "live"]);
+        assert.deepEqual(byKey(again, "history-row-arch").props.keys, ["ArrowDown", "ArrowUp", "Home", "End"]);
+        assert.equal(byKey(again, "session-history-status").props.value, "all");
+    }
+});
+
+test("the English catalog has the required plain recovery strings and no interpolation in them", function () {
+    const catalog = JSON.parse(fs.readFileSync(path.join(PLUGIN, "locales", "en.json"), "utf8"));
+    const required = [
+        "inbox.openFailed",
+        "inbox.accessDenied",
+        "inbox.replyFailed",
+        "inbox.replyStale",
+        "history.openFailed",
+        "history.accessDenied",
+        "history.restoreMissing",
+        "history.restoreUnknown",
+        "history.restoreInvalid",
+    ];
+    for (const key of required) {
+        assert.equal(typeof catalog[key], "string", key);
+        assert.ok(catalog[key].trim() !== "", key);
+        assert.equal(/\{\{/.test(catalog[key]), false, key);
+    }
+    assert.equal(catalog["history.filter.allStatuses"], "All");
+    assert.equal(catalog["history.status.active"], "Not archived");
+    assert.equal(catalog["history.status.archived"], "Archived");
+    assert.match(catalog["inbox.hideHelp"], /Hide and Mute/);
+    assert.match(catalog["history.hideHelp"], /Hide and Mute/);
+    assert.match(catalog["history.hideHelp"], /Desktop/);
+    assert.match(catalog["history.hideHelp"], /Show again/);
+    assert.match(catalog["history.recoveryHelp"], /Unarchive/);
+    assert.match(catalog["history.recoveryHelp"], /Search sessions/);
+    assert.equal(catalog["inbox.partial"].trim() !== "", true);
+    assert.equal(catalog["section.archivedPending"].trim() !== "", true);
+    // The header More overflow names itself and its Archived recovery option plainly.
+    assert.equal(catalog["history.more.label"].trim() !== "", true);
+    assert.match(catalog["history.more.placeholder"], /…/);
+    assert.match(catalog["history.more.archived"], /Archived/);
 });

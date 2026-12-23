@@ -1,11 +1,14 @@
 // The Session history dialog: one centered, host-drawn modal (Dialog size `large`), with a fixed
-// header (search and the project, status and time filters), a list that builds only its visible
-// rows, and a footer that says what is listed and offers the next page. Rows carry their archive
-// state in words as well as by tone, so archived and active sessions read apart without relying on
-// a colour.
+// header (search and the project, status and time filters, compact help), a list that builds only
+// its visible rows, and a footer that says what is listed and offers Refresh and the next page.
+// Rows carry their archive state in words as well as by tone: Archived is distinct from Not
+// archived, and neither claims desktop visibility. The header's More… overflow reaches Archived
+// recovery without adding a primary tab, keeps concise Hide/Mute help, and the footer marks
+// refreshing and stale snapshots plainly.
 //
-// Every label comes from the catalog. A row's press opens that session (the only write this view
-// causes, and only on a deliberate pick); nothing here archives, restores or deletes.
+// Every label comes from the catalog. A row's press opens that session; an archived row's own
+// Unarchive button, a sibling of the row in an overflow-safe trailing chip, restores it and never
+// opens it. Nothing here archives or deletes.
 
 const ui = require("@opencode/ui");
 const history = require("@self/history");
@@ -21,6 +24,18 @@ const CONTROLS = Object.freeze({ w: "full", gap: 8, align: "start" });
 const FILTERS = Object.freeze({ gap: 8, align: "center", shrink: true, minW: 0 });
 const LIST = Object.freeze({ key: "session-history-list", w: "full", grow: 1, minH: 0, direction: "col", role: "list", scrollY: true });
 const ROW = Object.freeze({ w: "full", direction: "col", px: 12, py: 7, gap: 2, radius: 6, role: "button", hoverTransition: "instant", hoverGroup: true });
+// An archived row's own Unarchive button sits beside the row, never inside it: a nested control's
+// press reaches the pressable ancestor, so a button inside the row would also open the session.
+// The row takes the width that leaves, and the button keeps its own.
+const ROW_SLOT = Object.freeze({ w: "full", direction: "row", align: "center", gap: 8 });
+const ROW_FILL = Object.freeze({ grow: 1, shrink: true, minW: 0 });
+// A quiet secondary action beside the row: `ghost-muted` is the host's own softer ghost, so the
+// button reads as available without competing with the row's title.
+const UNARCHIVE = Object.freeze({ h: 24, px: 8, radius: 4, variant: "ghost-muted", size: "small" });
+// ui.button takes no fill or border props, so the chip is a non-interactive wrapper around it:
+// the row's archive-chip tokens (surface-1, border-weak), with the button's own hover and focus
+// ring drawn on top.
+const UNARCHIVE_CHIP = Object.freeze({ radius: 4, fill: "surface-1", border: "border-weak", shrink: false });
 const LIT = Object.freeze({ key: "lit", pin: { top: 0, left: 0, right: 0, bottom: 0 }, radius: 6, fill: "surface-hover", revealOnHover: true, enter: "none", exit: "none" });
 const LINE1 = Object.freeze({ w: "full", h: 18, gap: 8, align: "center" });
 const LINE2 = Object.freeze({ w: "full", h: 16, gap: 8, align: "center" });
@@ -37,6 +52,13 @@ const FOOT = Object.freeze({ w: "full", px: 2, pt: 8, gap: 8, align: "center", j
 // with the page button: they wrap inside their own column instead of pushing it out.
 const FOOT_INFO = Object.freeze({ gap: 2, grow: 1, shrink: true, minW: 0 });
 const FOOT_TEXT = Object.freeze({ size: 12, lineHeight: 16, color: "text-faint", wrap: true, w: "full" });
+const REFRESHING_TEXT = Object.freeze(Object.assign({}, FOOT_TEXT, { role: "status" }));
+const FOOT_ACTIONS = Object.freeze({ gap: 8, align: "center", shrink: false });
+// The compact help under the toolbar: the archive state is not desktop visibility.
+const NOTES = Object.freeze({ w: "full", direction: "col", gap: 2 });
+const HELP = Object.freeze({ size: 12, lineHeight: 16, color: "text-faint", wrap: true, w: "full" });
+const STALE = Object.freeze({ w: "full", direction: "row", align: "center", gap: 6, px: 8, py: 6, radius: 6, fill: "surface-2", border: "border-weak" });
+const STALE_TEXT = Object.freeze({ size: 12, lineHeight: 16, color: "text-weak", wrap: true, grow: 1, shrink: true, minW: 0, role: "status" });
 const MIDDLE = Object.freeze({ w: "full", grow: 1, minH: 120, direction: "col", center: true, gap: 8 });
 const MESSAGE = Object.freeze({ size: 13, lineHeight: 18, color: "text-faint", wrap: true, w: "full", textAlign: "center" });
 // The project picker: a trigger in the toolbar and a native menu popover anchored under it. The
@@ -55,6 +77,11 @@ const PROJECT_LIST = Object.freeze({ w: "full", direction: "col", gap: 2, role: 
 const PROJECT_ROW = Object.freeze({ w: "full", h: 26, px: 8, py: 5, gap: 6, align: "center", direction: "row", radius: 4, role: "button", hoverGroup: true, hover: "surface-hover", press: "surface-press", hoverTransition: "instant" });
 const PROJECT_ROW_TEXT = Object.freeze({ size: 12, lineHeight: 16, color: "text-base", textAlign: "start", noWrap: true, truncate: true, grow: 1, shrink: true, minW: 0 });
 const PROJECT_NOTE = Object.freeze({ size: 12, lineHeight: 16, color: "text-faint", wrap: true, w: "full", role: "status" });
+// The header's More overflow: a native select with an ellipsis placeholder and one explicit
+// Archived recovery option. It is not a primary tab: the default list and the Status filter stay
+// as they are, and picking Archived recovery narrows the same list without offering a separate
+// tab strip.
+const OVERFLOW_WIDTH = 96;
 
 // "just now", then minutes, hours and days, from a row's timestamp. Whole days is the floor.
 function age(I18n, ms) {
@@ -124,22 +151,23 @@ function projectRow(v, env, value, label, selected) {
     }), kids);
 }
 
-// The popover's content: its own search field, the matching options (All projects always first),
-// and the empty/no-match notes. It reads no data: the controller's project list is already loaded.
-// The host owns Escape, placement and focus: the field's focusDown gives Down a drawn target, and
-// the focusGroup list invokes an option with Return.
+// The popover's content: its own search field, the matching options (All projects always first,
+// then the ranked matches), and the empty/no-match notes. It reads no data: the controller's
+// project list is already loaded. The host owns Escape, placement and focus: the field's focusDown
+// gives Down a drawn target, and the focusGroup list invokes an option with Return.
 function renderProject(v, env) {
     const I18n = env.I18n;
     const options = Array.isArray(env.projects) ? env.projects : [];
     const query = typeof env.query === "string" ? env.query : "";
-    const matching = options.filter(function (option) {
-        return history.matchesProject(option, query);
-    });
+    // Ranked, not merely filtered: the project whose name was typed leads, and a folder that only
+    // contains that name follows it, so the best answer is the row the reader sees first.
+    const matching = history.matchingProjects(options, query);
     const rows = [projectRow(v, env, "all", I18n.T("history.filter.allProjects"), env.project === "all")];
     for (const option of matching) {
         rows.push(projectRow(v, env, option.value, option.label, env.project === option.value));
     }
-    // ArrowDown from the field always has a drawn target: the first match, else All.
+    // ArrowDown from the field always has a drawn target: the first match, else All. That is the
+    // established behavior: with no query the field lands on All projects, not on an option.
     const down = query.trim() !== "" && matching.length > 0
         ? "session-history-project-" + matching[0].value
         : "session-history-project-all";
@@ -161,8 +189,10 @@ function renderProject(v, env) {
     } else if (matching.length === 0 && query.trim() !== "") {
         kids.push(ui.text(I18n.T("history.project.noMatch"), PROJECT_NOTE));
     }
+    // The list is keyed by its query, so a retype is a new scroller rather than the old one at the
+    // old offset: the ranked first match is at the top where it is read, not scrolled out of view.
     kids.push(ui.frame(Object.assign({}, PROJECT_LIST, {
-        key: "session-history-project-list",
+        key: "session-history-project-list:" + query,
     }), rows));
     return ui.col(PROJECT_POPOVER, kids);
 }
@@ -172,6 +202,32 @@ function renderProject(v, env) {
 // filter.
 function projectFilter(v, env) {
     return ui.col(PROJECT_COL, [projectTrigger(v, env)]);
+}
+
+// The header overflow: a native, labelled select (`More…`) whose one option is Archived recovery.
+// It opens the Archived filter through the existing setStatus callback, leaving the current query,
+// project and time filters in place; the Status select still offers All / Not archived / Archived
+// as the return path. The select stays at its placeholder after a pick, so the same overflow is
+// available again on every draw and keyboard focus returns to it on dismissal by the host.
+function overflowSelect(v, env) {
+    const I18n = env.I18n;
+    return ui.select({
+        key: "session-history-overflow",
+        label: I18n.T("history.more.label"),
+        placeholder: I18n.T("history.more.placeholder"),
+        value: "",
+        options: [{
+            value: "archived",
+            label: I18n.T("history.more.archived"),
+        }],
+        w: OVERFLOW_WIDTH,
+        onChange: v.Handler(function (event) {
+            const value = event && event.value;
+            if (value === "archived") {
+                env.setStatus("archived");
+            }
+        }),
+    });
 }
 
 // The one time-span wording, shared by the picker and the footer: all time, the catalog's own
@@ -256,7 +312,7 @@ function row(v, env, item) {
         line2.push(ui.text(said.created, AGE));
     }
     line2.push(ui.text(said.updated, AGE));
-    return ui.frame(ROW, {
+    const body = ui.frame(ROW, {
         key: "history-row-" + item.id,
         label: rowLabel(env, item, said),
         help: title,
@@ -287,6 +343,51 @@ function row(v, env, item) {
         ]),
         ui.row(LINE2, line2),
     ]);
+    // An active row is the row alone: there is nothing to restore.
+    if (!item.archived) {
+        return body;
+    }
+    // Archived: Unarchive beside it, the only write this dialog makes. Its press never reaches the
+    // row, so it cannot also open the session. One write runs at a time, so every button but that
+    // session's own is inert meanwhile rather than looking pressable and doing nothing: the busy
+    // one shows the host's own loader, and the rest are plainly disabled.
+    const busy = env.restoring === item.id;
+    const blocked = env.restoring != null && !busy;
+    const button = ui.button(Object.assign({}, UNARCHIVE, {
+        key: "history-unarchive-" + item.id,
+        text: env.I18n.T("history.unarchive"),
+        label: env.I18n.T("history.unarchive.label", { title: title }),
+        loading: busy,
+        disabled: blocked,
+        onPress: v.Handler(function () {
+            env.restore(item);
+        }),
+    }));
+    return ui.row(Object.assign({}, ROW_SLOT, { key: "history-slot-" + item.id }), [
+        ui.box(ROW_FILL, [body]),
+        ui.box(Object.assign({}, UNARCHIVE_CHIP, { key: "history-unarchive-chip-" + item.id }), [button]),
+    ]);
+}
+
+// Explicit refresh, available in the ready dialog beside Load more. While a refresh runs its
+// button shows the host's loader and takes no second press; the controller keeps the rows and
+// focus intact, so the list never jumps to the search field to announce progress.
+function refreshButton(v, env) {
+    const I18n = env.I18n;
+    const refreshing = env.refreshing === true;
+    return ui.button({
+        key: "session-history-refresh",
+        text: I18n.T("history.refresh"),
+        label: I18n.T(refreshing ? "history.refreshing" : "history.refresh"),
+        variant: "ghost",
+        size: "small",
+        loading: refreshing,
+        onPress: v.Handler(function () {
+            if (env.refreshing !== true && typeof env.refresh === "function") {
+                env.refresh();
+            }
+        }),
+    });
 }
 
 // The middle of the dialog: the list, or what stands in its place. A partial list keeps its rows and
@@ -388,6 +489,7 @@ function render(v, env) {
                 }),
             }),
         ]),
+        overflowSelect(v, env),
     ];
 
     const foot = [];
@@ -418,27 +520,47 @@ function render(v, env) {
         if (appliedStatus(env) !== "all") {
             info.push(ui.text(I18n.T("history.statusWindow", { status: statusLabel(I18n, appliedStatus(env)) }), FOOT_TEXT));
         }
+        if (env.refreshing === true) {
+            info.push(ui.text(I18n.T("history.refreshing"), REFRESHING_TEXT));
+        }
         foot.push(ui.col(FOOT_INFO, info));
     }
-    if (env.phase === "ready" && (env.next != null || env.failed === "more")) {
-        foot.push(ui.button({
-            key: "session-history-more",
-            text: I18n.T(env.failed === "more" ? "history.retry" : "history.more"),
-            variant: "ghost",
-            size: "small",
-            onPress: v.Handler(function () {
-                if (env.failed === "more") {
-                    env.retry();
-                } else {
-                    env.loadMore();
-                }
-            }),
-        }));
+    const actions = [];
+    if (env.phase === "ready") {
+        actions.push(refreshButton(v, env));
+        if (env.next != null || env.failed === "more") {
+            actions.push(ui.button({
+                key: "session-history-more",
+                text: I18n.T(env.failed === "more" ? "history.retry" : "history.more"),
+                variant: "ghost",
+                size: "small",
+                onPress: v.Handler(function () {
+                    if (env.failed === "more") {
+                        env.retry();
+                    } else {
+                        env.loadMore();
+                    }
+                }),
+            }));
+        }
+    }
+    if (actions.length > 0) {
+        foot.push(ui.row(FOOT_ACTIONS, actions));
     }
 
     const head = [ui.row(CONTROLS, controls)];
     // Said once, plainly: the list covers every project and both archive states.
-    head.push(ui.text(I18n.T("history.scope"), { size: 12, lineHeight: 16, color: "text-faint", wrap: true, w: "full" }));
+    head.push(ui.text(I18n.T("history.scope"), HELP));
+    const notes = [];
+    // A stale snapshot keeps its rows but says so, and never pretends to be current.
+    if (env.stale === true) {
+        notes.push(ui.row(STALE, { key: "session-history-stale" }, [ui.text(I18n.T("history.stale"), STALE_TEXT)]));
+    }
+    // Concise native help: archive state is not desktop visibility, and archived recovery lives
+    // on archived rows and in Desktop's own Search sessions.
+    notes.push(ui.text(I18n.T("history.hideHelp"), HELP));
+    notes.push(ui.text(I18n.T("history.recoveryHelp"), HELP));
+    head.push(ui.col(NOTES, notes));
 
     return ui.col(ROOT, [
         ui.col(HEAD, head),

@@ -35,9 +35,11 @@ function page(rows, next) {
     return { data: rows, cursor: { next: next == null ? null : next, previous: null } };
 }
 
-// A controller driven by queued answers, in the order history.js asks for them.
-function fakeDeps(answers) {
+// A controller driven by queued answers, in the order history.js asks for them. Writes are queued
+// separately: a GET never consumes a write answer or the other way round.
+function fakeDeps(answers, writes) {
     const queue = answers.slice();
+    const writeQueue = (writes || []).slice();
     const calls = [];
     let open = true;
     return {
@@ -64,6 +66,9 @@ function fakeDeps(answers) {
         onRedraw: function () {
             calls.push({ kind: "redraw" });
         },
+        onRestoreFailed: function (info) {
+            calls.push({ kind: "restoreFailed", info: info });
+        },
         fetch: async function (path) {
             calls.push({ kind: "fetch", path: path });
             const answer = queue.shift();
@@ -75,9 +80,30 @@ function fakeDeps(answers) {
             }
             return answer;
         },
+        write: async function (path, body) {
+            calls.push({ kind: "write", path: path, body: body });
+            const answer = writeQueue.shift();
+            if (answer === undefined) {
+                throw new Error("no queued write answer");
+            }
+            if (answer instanceof Error) {
+                throw answer;
+            }
+            return answer;
+        },
         fetches: function () {
             return calls.filter(function (c) {
                 return c.kind === "fetch";
+            });
+        },
+        writes: function () {
+            return calls.filter(function (c) {
+                return c.kind === "write";
+            });
+        },
+        failures: function () {
+            return calls.filter(function (c) {
+                return c.kind === "restoreFailed";
             });
         },
     };
@@ -121,6 +147,18 @@ test("a payload that is not the session page is rejected, not read as an empty l
     for (const bad of [null, undefined, 5, "x", [], {}, { data: null }, { data: {} }, { cursor: {} }]) {
         assert.equal(history.parsePage(bad).ok, false, JSON.stringify(bad));
     }
+});
+
+test("a single-session readback requires the documented { data } envelope and matching id", function () {
+    const record = session({ id: "ses_x" });
+    const wrapped = history.parseSession({ data: record }, "ses_x");
+    assert.ok(wrapped);
+    assert.equal(wrapped.id, "ses_x");
+    // v2.6.7 GET /api/session/{sessionID} requires { data: Session.Info }; a bare record is refused.
+    assert.equal(history.parseSession(record, "ses_x"), null);
+    assert.equal(history.parseSession({ data: record }, "ses_y"), null);
+    assert.equal(history.parseSession({ data: null }, "ses_x"), null);
+    assert.equal(history.parseSession(null, "ses_x"), null);
 });
 
 test("a page reads both archive states and keeps the next cursor", function () {
@@ -368,8 +406,8 @@ test("search matches every word across title, project and folder, ignoring case"
 // ---------------------------------------------------------------------------------------------
 // Controller
 
-async function opened(answers) {
-    const deps = fakeDeps(answers);
+async function opened(answers, writes) {
+    const deps = fakeDeps(answers, writes);
     const ctrl = history.createController(deps);
     await ctrl.open();
     await settle();
@@ -815,4 +853,319 @@ test("picker search is transient: session query, rows and the picked project are
     assert.deepEqual(ctrl.rows(), []);
     // All projects is the view's own first entry, never a model option.
     assert.equal(options.some(function (o) { return o.value === "all"; }), false);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Unarchive (restore)
+
+// The documented restore write: the same session path the archive write uses, with archived false.
+const RESTORED = { ok: true, status: 204, json: null };
+
+test("restoring an archived row writes the documented PATCH and clears its archive state", async function () {
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: "ses_arch", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+    ], [RESTORED]);
+    assert.equal(ctrl.rows()[0].archived, true);
+
+    assert.equal(await ctrl.restore(ctrl.rows()[0]), true);
+    assert.deepEqual(deps.writes(), [{
+        kind: "write",
+        path: "local:/api/session/ses_arch",
+        body: { archived: false },
+    }]);
+    // The row stays listed, now active: the list is not reloaded to learn what the server just said.
+    assert.equal(ctrl.rows().length, 1);
+    assert.equal(ctrl.rows()[0].id, "ses_arch");
+    assert.equal(ctrl.rows()[0].archived, false);
+    assert.equal(ctrl.state.restoring, null);
+    // Nothing was read again by the write; the existing pages stand.
+    assert.equal(deps.fetches().length, 2);
+});
+
+test("a restore refuses rows that are already active, unknown, or malformed", async function () {
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([
+            session({ id: "ses_live" }),
+            session({ id: "ses_arch", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } }),
+        ], null) },
+        { ok: true, status: 200, json: [] },
+    ], [RESTORED]);
+    const live = ctrl.state.items.find(function (r) { return r.id === "ses_live"; });
+    assert.equal(await ctrl.restore(live), false);
+    assert.equal(await ctrl.restore(null), false);
+    assert.equal(await ctrl.restore({}), false);
+    assert.equal(await ctrl.restore({ id: "" }), false);
+    // An id this list does not hold is not written either: the press must act on a drawn row.
+    assert.equal(await ctrl.restore({ id: "ses_gone", archived: true }), false);
+    assert.deepEqual(deps.writes(), []);
+    assert.equal(ctrl.state.restoring, null);
+});
+
+test("the session id is percent-encoded in the write path", async function () {
+    const awkward = "ses/a b+c=d";
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: awkward, time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+    ], [RESTORED]);
+    assert.equal(await ctrl.restore(ctrl.rows()[0]), true);
+    assert.equal(deps.writes()[0].path, "local:/api/session/ses%2Fa%20b%2Bc%3Dd");
+});
+
+test("one restore at a time: a second press while the write runs is ignored", async function () {
+    let release;
+    const pending = new Promise(function (resolve) { release = resolve; });
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([
+            session({ id: "ses_a", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } }),
+            session({ id: "ses_b", time: { created: 1, updated: NOW - 3 * HOUR, archived: NOW - 2 * HOUR } }),
+        ], null) },
+        { ok: true, status: 200, json: [] },
+    ], [pending]);
+    const first = ctrl.restore(ctrl.rows()[0]);
+    await settle();
+    assert.equal(ctrl.state.restoring, "ses_a");
+    // The rows still say archived while the write is in flight: no optimistic flip.
+    assert.equal(ctrl.state.items.filter(function (r) { return r.archived; }).length, 2);
+    assert.equal(await ctrl.restore(ctrl.rows()[1]), false);
+    assert.equal(deps.writes().length, 1);
+
+    release(RESTORED);
+    assert.equal(await first, true);
+    assert.equal(ctrl.state.restoring, null);
+    assert.equal(ctrl.state.items.find(function (r) { return r.id === "ses_a"; }).archived, false);
+    // The other row is untouched and can now be restored.
+    assert.equal(ctrl.state.items.find(function (r) { return r.id === "ses_b"; }).archived, true);
+});
+
+test("a refused restore keeps the row archived and reports the failure with its status", async function () {
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: "ses_arch", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+    ], [{ ok: false, status: 500, json: null }]);
+    assert.equal(await ctrl.restore(ctrl.rows()[0]), false);
+    assert.equal(ctrl.state.items[0].archived, true);
+    assert.equal(ctrl.state.restoring, null);
+    const failed = deps.failures();
+    assert.equal(failed.length, 1);
+    assert.equal(failed[0].info.id, "ses_arch");
+    assert.equal(failed[0].info.status, 500);
+});
+
+test("a restore is accepted only on the documented 204, not any other successful status", async function () {
+    for (const answer of [
+        { ok: true, status: 200, json: null },
+        { ok: true, status: 202, json: {} },
+        { ok: true, status: 204, json: null },
+    ]) {
+        const { deps, ctrl } = await opened([
+            { ok: true, status: 200, json: page([session({ id: "ses_arch", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } })], null) },
+            { ok: true, status: 200, json: [] },
+        ], [answer]);
+        const ok = await ctrl.restore(ctrl.rows()[0]);
+        if (answer.status === 204) {
+            assert.equal(ok, true, String(answer.status));
+            assert.equal(ctrl.state.items[0].archived, false);
+            assert.equal(deps.failures().length, 0);
+        } else {
+            assert.equal(ok, false, String(answer.status));
+            assert.equal(ctrl.state.items[0].archived, true);
+            assert.equal(deps.failures().length, 1);
+        }
+    }
+});
+
+test("a transport failure during a restore is a reported failure, not a throw", async function () {
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: "ses_arch", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+    ], [new Error("offline")]);
+    assert.equal(await ctrl.restore(ctrl.rows()[0]), false);
+    assert.equal(ctrl.state.items[0].archived, true);
+    assert.equal(ctrl.state.restoring, null);
+    assert.equal(deps.failures().length, 1);
+    // No HTTP answer means no status to name: the message stays the generic one.
+    assert.equal(deps.failures()[0].info.status, null);
+});
+
+test("a restore that lands after the dialog closed changes no state and reports nothing", async function () {
+    let release;
+    const pending = new Promise(function (resolve) { release = resolve; });
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: "ses_arch", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+        // The reopen's own two reads.
+        { ok: true, status: 200, json: page([session({ id: "ses_arch", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+    ], [pending]);
+    const write = ctrl.restore(ctrl.rows()[0]);
+    await settle();
+    ctrl.close();
+    release(RESTORED);
+    assert.equal(await write, false);
+    // The closed dialog owes nothing: no rows rewritten, no toast raised after the fact.
+    assert.equal(deps.failures().length, 0);
+    assert.equal(ctrl.state.restoring, null);
+    assert.equal(ctrl.state.phase, "idle");
+
+    // A reopen reads the server again rather than trusting the stale in-memory row.
+    await ctrl.open();
+    await settle();
+    assert.equal(ctrl.state.items[0].archived, true);
+});
+
+test("a restore that lands after a fresh reopen does not write into the new walk", async function () {
+    let release;
+    const pending = new Promise(function (resolve) { release = resolve; });
+    const { ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: "ses_arch", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+        { ok: true, status: 200, json: page([session({ id: "ses_arch", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+    ], [pending]);
+    const write = ctrl.restore(ctrl.rows()[0]);
+    await settle();
+    ctrl.close();
+    await ctrl.open();
+    await settle();
+    release(RESTORED);
+    assert.equal(await write, false);
+    // The reopened list holds the server's own answer: the row is archived as it was read.
+    assert.equal(ctrl.state.items[0].archived, true);
+    assert.equal(ctrl.state.restoring, null);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Project picker ranking
+
+// The picker's own options, as the real dialog builds them: the project's own entry plus the
+// subfolders that are only known by path. Alphabetical order alone would put every subfolder above
+// the project whose name the user typed.
+function petvetora() {
+    return [
+        { value: "dir:/p/PetVetora/contact-sheets", label: "contact-sheets", paths: ["/p/PetVetora/contact-sheets"] },
+        { value: "dir:/p/PetVetora/latest", label: "latest", paths: ["/p/PetVetora/latest"] },
+        { value: "dir:/p/PetVetora/out", label: "out", paths: ["/p/PetVetora/out"] },
+        { value: "project:prj_pet", label: "PetVetora", paths: ["/p/PetVetora"] },
+        { value: "dir:/p/PetVetora/related-names", label: "related-names", paths: ["/p/PetVetora/related-names"] },
+        { value: "dir:/p/PetVetora/shots", label: "shots", paths: ["/p/PetVetora/shots"] },
+        { value: "project:prj_alpha", label: "Alpha app", paths: ["/p/alpha"] },
+    ];
+}
+
+test("the picker ranks the exact label ahead of partial labels, and both ahead of path matches", function () {
+    const options = petvetora();
+    const ranked = history.matchingProjects(options, "petvetora");
+    assert.deepEqual(ranked.map(function (o) { return o.value; }), [
+        "project:prj_pet",
+        "dir:/p/PetVetora/contact-sheets",
+        "dir:/p/PetVetora/latest",
+        "dir:/p/PetVetora/out",
+        "dir:/p/PetVetora/related-names",
+        "dir:/p/PetVetora/shots",
+    ]);
+    // The unmatched project is still filtered out, exactly as before.
+    assert.equal(ranked.some(function (o) { return o.value === "project:prj_alpha"; }), false);
+});
+
+test("a partial label match still comes before anything matched only by its folder", function () {
+    // The third option's label never contains the query words: only its folder does.
+    const options = [
+        { value: "dir:/work/pet-vetora", label: "archive", paths: ["/work/pet-vetora"] },
+        { value: "project:prj_pet", label: "PetVetora", paths: ["/p/PetVetora"] },
+        { value: "project:prj_notes", label: "PetVetora notes", paths: ["/p/notes"] },
+        { value: "project:prj_alpha", label: "Alpha app", paths: ["/p/alpha"] },
+    ];
+    assert.deepEqual(
+        history.matchingProjects(options, "pet").map(function (o) { return o.value; }),
+        ["project:prj_pet", "project:prj_notes", "dir:/work/pet-vetora"],
+    );
+    // A folder-only match is still found: folder search is preserved, only demoted.
+    assert.deepEqual(
+        history.matchingProjects(options, "pet-v").map(function (o) { return o.value; }),
+        ["dir:/work/pet-vetora"],
+    );
+});
+
+test("ranking is stable and idempotent: the same query always reads the same, and an empty one keeps order", function () {
+    const options = petvetora();
+    const once = history.matchingProjects(options, "  PETVETORA  ").map(function (o) { return o.value; });
+    const twice = history.matchingProjects(options, "petvetora").map(function (o) { return o.value; });
+    const thrice = history.matchingProjects(history.matchingProjects(options, "petvetora"), "petvetora").map(function (o) { return o.value; });
+    assert.deepEqual(once, twice);
+    assert.deepEqual(thrice, once);
+    // Within a tier the menu still reads alphabetically.
+    assert.deepEqual(
+        history.matchingProjects(options, "petvetora").filter(function (o) { return o.label.indexOf("PetVetora") !== 0; })
+            .map(function (o) { return o.label; }),
+        ["contact-sheets", "latest", "out", "related-names", "shots"],
+    );
+    // No query is the whole list in the caller's order: the menu is unchanged when nothing narrows.
+    assert.deepEqual(
+        history.matchingProjects(options, "").map(function (o) { return o.value; }),
+        options.map(function (o) { return o.value; }),
+    );
+    assert.deepEqual(history.matchingProjects(options, "zzz"), []);
+});
+
+test("a toast's Retry after the dialog closed writes nothing", async function () {
+    const { deps, ctrl } = await opened([
+        { ok: true, status: 200, json: page([session({ id: "ses_arch", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } })], null) },
+        { ok: true, status: 200, json: [] },
+    ], [{ ok: false, status: 503, json: null }]);
+    const row = ctrl.rows()[0];
+    assert.equal(await ctrl.restore(row), false);
+    assert.equal(deps.failures().length, 1);
+
+    // The toast outlives the dialog; its Retry still holds the failed id. The rows are still in
+    // state.items after a close, so the guard cannot be "no row": it must be "no open list".
+    ctrl.close();
+    assert.equal(deps.writes().length, 1);
+    assert.equal(await ctrl.restore({ id: "ses_arch" }), false);
+    assert.equal(deps.writes().length, 1);
+    assert.equal(deps.failures().length, 1);
+    assert.equal(ctrl.state.restoring, null);
+});
+
+test("a restore is refused while a fresh walk is still loading", async function () {
+    let release;
+    const pending = new Promise(function (resolve) { release = resolve; });
+    const deps = fakeDeps([pending, { ok: true, status: 200, json: [] }]);
+    const ctrl = history.createController(deps);
+    const loading = ctrl.open();
+    await settle();
+    assert.equal(ctrl.state.phase, "loading");
+    assert.equal(await ctrl.restore({ id: "ses_arch" }), false);
+    assert.equal(deps.writes().length, 0);
+    release({ ok: true, status: 200, json: page([session({ id: "ses_arch", time: { created: 1, updated: NOW - 2 * HOUR, archived: NOW - HOUR } })], null) });
+    await loading;
+    await settle();
+    assert.equal(ctrl.state.phase, "ready");
+});
+
+test("the exact label beats a longer label that merely contains every query word", function () {
+    // "A PetVetora mirror" contains all of "petvetora" and sorts alphabetically first; the exact
+    // name must still lead it.
+    const options = [
+        { value: "project:prj_mirror", label: "A PetVetora mirror", paths: ["/p/mirror"] },
+        { value: "project:prj_pet", label: "PetVetora", paths: ["/p/PetVetora"] },
+        { value: "dir:/p/PetVetora/out", label: "out", paths: ["/p/PetVetora/out"] },
+    ];
+    assert.deepEqual(
+        history.matchingProjects(options, "petvetora").map(function (o) { return o.value; }),
+        ["project:prj_pet", "project:prj_mirror", "dir:/p/PetVetora/out"],
+    );
+    // Case and surrounding space are the same query: the exact name still leads.
+    for (const query of ["  PetVetora  ", "PETVETORA", "pEtVeToRa"]) {
+        assert.equal(history.matchingProjects(options, query)[0].value, "project:prj_pet", query);
+    }
+    // A prefix is not an exact name: both are label matches, and the alphabet decides within them.
+    const prefixed = [
+        { value: "project:prj_pet", label: "PetVetora", paths: [] },
+        { value: "project:prj_a", label: "PetVetora app", paths: [] },
+    ];
+    assert.deepEqual(
+        history.matchingProjects(prefixed, "petvetora").map(function (o) { return o.value; }),
+        ["project:prj_pet", "project:prj_a"],
+    );
 });

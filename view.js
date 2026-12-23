@@ -110,6 +110,16 @@ const CALLOUT_TEXT = Object.freeze({ size: 12, lineHeight: 16, color: "text-weak
 
 const EMPTY = Object.freeze({ w: "full", h: 56, center: true });
 const EMPTY_TEXT = Object.freeze({ size: 13, color: "text-faint" });
+// A quiet status line above the groups when the controller could not check every session.
+const PARTIAL = Object.freeze({ key: "inbox-partial", w: "full", pl: 12, pr: 10, pt: 6, pb: 2 });
+const PARTIAL_TEXT = Object.freeze({ size: 12, lineHeight: 16, color: "text-faint", wrap: true, w: "full" });
+const PARTIAL_H = 40;
+// The navigation-only archived pending group names what a row does, then its rows.
+const ARCHIVED_NOTE = Object.freeze({ key: "inbox-archived-note", w: "full", h: 20, pl: 12, pr: 10, align: "center" });
+const ARCHIVED_NOTE_TEXT = Object.freeze({ size: 12, lineHeight: 16, color: "text-faint", noWrap: true, truncate: true, grow: 1, shrink: true, minW: 0 });
+// The concise Hide/Mute help at the list's end: a footer note, not a focusable row.
+const HELP = Object.freeze({ key: "inbox-hide-help", w: "full", pl: 12, pr: 10, pt: 8, pb: 4 });
+const HELP_TEXT = Object.freeze({ size: 12, lineHeight: 16, color: "text-faint", wrap: true, w: "full" });
 // The filter under the list, as the Search sessions dialog draws its search: an icon and a bare
 // field, a hairline between it and the list.
 const SEARCH_H = 36;
@@ -161,14 +171,19 @@ const DESC = now({ size: 12, lineHeight: 16, color: "text-weak", wrap: true, w: 
 // card's bottom and its end alike.
 const BAR = now({ w: "full", h: 36, pl: 14, pr: 4, gap: 8, align: "center" });
 const ADVANCE = now({ key: "ans-submit-wrap", w: 28, h: 28 });
-// A permission: what it wants to do, the tool's arguments, and the three answers.
+// A permission: what it wants to do, every argument, and the three answers. When the scope cannot
+// be shown completely (the controller's reviewOnly, or a payload this view cannot render whole),
+// the card shows only the review note and Open session: never an inline decision over a partial
+// scope.
 const REQUEST = now({ size: 13, weight: "medium", lineHeight: 18, color: "text-chrome", wrap: true, w: "full", pl: 12, pr: 10, pt: 7, pb: 4, dir: "auto" });
+const REVIEW_NOTE = now({ size: 12, lineHeight: 16, color: "text-weak", wrap: true, w: "full", pl: 12, pr: 10, pb: 8, dir: "auto" });
 const ARGS_ROW = now({ w: "full", px: 10, pt: 2 });
 const ARGS = now({ w: "full", px: 8, py: 6, gap: 1, radius: 4, border: "border-weak" });
 const ARG = now({ size: 11, lineHeight: 15, color: "text-weak", mono: true, wrap: true, w: "full" });
 const FOOTER = now({ w: "full", px: 10, pt: 8, pb: 8, gap: 6, align: "center", justify: "end" });
-// The most of a permission's arguments the card lists.
-const MAX_ARGS = 8;
+// The key of the navigation-only Open session control: reviewOnly permissions use it too, so
+// keyboard handling can focus the same review action the unknown-payload fallback already draws.
+const REVIEW_KEY = "ans-open";
 
 function key(e) {
     return e.session.serverId + ":" + e.session.id;
@@ -222,31 +237,65 @@ function clip(text, max) {
     return flat;
 }
 
-// The callout's text and about how many lines it takes.
-function calloutText(e) {
+// A permission payload is safe to answer inline only when it carries a complete canonical scope:
+// non-empty action/resources text and every argument as a short string. The controller sets
+// reviewOnly for malformed, nested, unsafe or oversized requests; the view fails closed on any
+// shape it could not fully render, so a decision control never sits over a partial scope.
+function permissionNeedsReview(b) {
+    if (b == null || b.reviewOnly === true) {
+        return true;
+    }
+    if (typeof b.text !== "string" || b.text.trim() === "") {
+        return true;
+    }
+    if (!Array.isArray(b.input)) {
+        return true;
+    }
+    for (let i = 0; i < b.input.length; i++) {
+        if (typeof b.input[i] !== "string") {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The callout's text and about how many lines it takes. A permission never puts a clipped scope
+// preview in the row: a safe one shows its full scope in the reply card, and one needing review
+// says so instead of echoing a misleading partial request.
+function calloutText(env, e) {
     const blocked = e.blocked;
-    if (blocked == null || blocked.text === "") {
+    if (blocked == null) {
+        return [null, 0];
+    }
+    if (blocked.kind === "permission") {
+        if (!permissionNeedsReview(blocked)) {
+            return [null, 0];
+        }
+        const note = env.I18n.T("permission.reviewNote");
+        return [note, lengthOf(note) > CALLOUT_CHARS ? 2 : 1];
+    }
+    if (blocked.text === "") {
         return [null, 0];
     }
     const text = clip(blocked.text, CALLOUT_MAX);
     return [text, lengthOf(text) > CALLOUT_CHARS ? 2 : 1];
 }
 
-function cardHeight(e) {
+function cardHeight(env, e) {
     if (!waits(e)) {
         return CARD_H;
     }
-    const [, lines] = calloutText(e);
+    const [, lines] = calloutText(env, e);
     return CARD_H + 4 + 6 + 16 + (lines > 0 ? 1 + lines * 16 : 0) + 6;
 }
 
 // What a row reads as: its title, what it waits for (or its state), its folder and its age.
-function rowLabel(env, e, title) {
+function rowLabel(env, e, title, archived) {
     const I18n = env.I18n;
     const parts = [title];
     if (e.status === "approval" || e.status === "input") {
         parts.push(I18n.T(e.status === "approval" ? "waiting.permission" : "waiting.answer"));
-        const [text] = calloutText(e);
+        const [text] = calloutText(env, e);
         if (text) {
             parts.push(text);
         }
@@ -261,10 +310,15 @@ function rowLabel(env, e, title) {
     if (e.status !== "working") {
         parts.push(age(I18n, env.now - e.since));
     }
+    if (archived) {
+        parts.push(I18n.T("section.archivedPending"));
+    }
     return parts.join(", ");
 }
 
-function card(v, env, e) {
+// `archived` draws a pending row owned by an archived session: it opens the owner session only,
+// so it gets no hover reply card and no ArrowLeft reply entry.
+function card(v, env, e, archived) {
     const s = e.session;
     const I18n = env.I18n;
     const title = s.title !== "" ? s.title : I18n.T("untitled");
@@ -287,31 +341,34 @@ function card(v, env, e) {
     const kids = [ui.box(LIT), ui.row(LINE1, head), ui.row(LINE2, foot)];
     if (waits(e)) {
         const heading = I18n.T(e.status === "approval" ? "waiting.permission" : "waiting.answer");
-        const [text] = calloutText(e);
+        const [text] = calloutText(env, e);
         const body = [ui.text(heading, CALLOUT_HEAD)];
         if (text) {
             body.push(ui.text(text, CALLOUT_TEXT));
         }
         kids.push(ui.col(CALLOUT, body));
     }
-    return ui.frame(with_(CARD, {
+    const props = {
         key: "row-" + key(e),
-        label: rowLabel(env, e, title),
+        label: rowLabel(env, e, title, archived),
         press: "surface-press",
         onPress: v.Handler(function () {
             env.open(e);
         }),
-        onHover: v.Handler(function (ev) {
+    };
+    if (!archived) {
+        props.onHover = v.Handler(function (ev) {
             env.hover(e, ev.entered === true);
-        }),
+        });
         // ArrowLeft on a blocked row: into its reply card, which sits on that side.
-        keys: waits(e) ? ["ArrowLeft"] : undefined,
-        onKey: waits(e)
-            ? v.Handler(function () {
+        if (waits(e)) {
+            props.keys = ["ArrowLeft"];
+            props.onKey = v.Handler(function () {
                 env.enterCard(e);
-            })
-            : undefined,
-    }), kids);
+            });
+        }
+    }
+    return ui.frame(with_(CARD, props), kids);
 }
 
 function linesOf(text, chars) {
@@ -324,9 +381,16 @@ function hovercardHeight(env, e) {
     if (b == null) {
         return 4 + 29 + 44;
     } else if (b.kind === "permission") {
+        if (permissionNeedsReview(b)) {
+            return 4 + 11 + linesOf(env.I18n.T("permission.reviewTitle"), 40) * 18
+                + linesOf(env.I18n.T("permission.reviewNote"), 40) * 16 + 44;
+        }
         let h = 4 + 11 + linesOf(b.text, 40) * 18 + 44;
         if (b.input.length > 0) {
-            h += 14 + Math.min(b.input.length, MAX_ARGS) * 15;
+            h += 12;
+            for (let i = 0; i < b.input.length; i++) {
+                h += linesOf(b.input[i], 36) * 15;
+            }
         }
         return h;
     }
@@ -491,7 +555,7 @@ function questionBody(v, env, b, kids, foot) {
         justify: field ? undefined : "end",
         onPress: field
             ? v.Handler(function () {
-                env.focusAnswer(field);
+                env.focusAnswer(field, b);
             })
             : undefined,
         // Pressable, but no control of its own: not a Tab stop.
@@ -500,17 +564,34 @@ function questionBody(v, env, b, kids, foot) {
     }, bar));
 }
 
-function permissionBody(v, env, b, kids, foot) {
+function permissionBody(v, env, e, b, kids, foot) {
     const I18n = env.I18n;
+    if (permissionNeedsReview(b)) {
+        // No scope preview and no inline decision: the full request is reviewed natively in the
+        // session, where the host can show whatever malformed or nested shape it really has.
+        kids.push(ui.text(I18n.T("permission.reviewTitle"), REQUEST));
+        kids.push(ui.text(I18n.T("permission.reviewNote"), REVIEW_NOTE));
+        foot.push(ui.row(FOOTER, [
+            ui.button(now({
+                key: REVIEW_KEY,
+                text: I18n.T("answer.open"),
+                variant: "primary",
+                size: "small",
+                onPress: v.Handler(function () {
+                    env.open(e);
+                }),
+            })),
+        ]));
+        return;
+    }
     const sending = env.sending;
     const busy = sending.kind === "sending" && sending.id === b.id;
-    kids.push(ui.text(b.text !== "" ? b.text : I18n.T("waiting.permission"), REQUEST));
+    kids.push(ui.text(b.text, REQUEST));
     if (b.input.length > 0) {
         const args = [];
         for (let i = 0; i < b.input.length; i++) {
-            if (i >= MAX_ARGS) {
-                break;
-            }
+            // Every argument is drawn in full: no count cap and no truncation on the card that
+            // carries the decision controls.
             args.push(ui.text(b.input[i], ARG));
         }
         kids.push(ui.box(ARGS_ROW, [ui.col(ARGS, args)]));
@@ -558,13 +639,13 @@ function hovercard(v, env, e) {
     if (b && b.kind === "question") {
         questionBody(v, env, b, kids, foot);
     } else if (b && b.kind === "permission") {
-        permissionBody(v, env, b, kids, foot);
+        permissionBody(v, env, e, b, kids, foot);
     } else {
         // What it waits for isn't known here (another server's session): answer it in its tab.
         kids.push(ui.text(I18n.T(e.status === "approval" ? "waiting.permission" : "waiting.answer"), REQUEST));
         foot.push(ui.row(FOOTER, [
             ui.button(now({
-                key: "ans-open",
+                key: REVIEW_KEY,
                 text: I18n.T("answer.open"),
                 variant: "primary",
                 size: "small",
@@ -602,37 +683,55 @@ function render(v, env) {
     let y = INSET;
     let hovered = null;
     let hoveredTop = 0;
+    let listed = 0;
 
-    function group(id, title, entries) {
+    // A partial read says so above the groups, so missing archived requests are never a silent
+    // gap. It is a status note, not a session row.
+    if (env.partial === true) {
+        rows.push(ui.row(PARTIAL, { role: "status" }, [ui.text(I18n.T("inbox.partial"), PARTIAL_TEXT)]));
+        y += PARTIAL_H;
+    }
+
+    function group(id, title, entries, archived) {
+        const list = Array.isArray(entries) ? entries : [];
         const shown = [];
-        for (const e of entries) {
-            if (model.matches(e, env.query)) {
+        for (const e of list) {
+            if (e != null && model.matches(e, env.query)) {
                 shown.push(e);
             }
         }
         if (shown.length === 0) {
             return;
         }
-        const first = rows.length === 0;
+        const first = listed === 0;
         const after = ui.text(String(shown.length), GROUP_TEXT);
         rows.push(ui.row(first ? GROUP : GROUP_NEXT, { key: "group-" + id }, [ui.text(title, GROUP_TEXT), after]));
         y += first ? GROUP_H : GROUP_H + GROUP_HEAD;
+        if (archived) {
+            rows.push(ui.row(ARCHIVED_NOTE, [ui.text(I18n.T("inbox.archivedPending.note"), ARCHIVED_NOTE_TEXT)]));
+            y += ARCHIVED_NOTE.h;
+        }
         for (const e of shown) {
-            if (env.hovered === key(e)) {
+            // Archived pending rows are navigation-only: they never take the hover selection key.
+            if (!archived && env.hovered === key(e)) {
                 hovered = e;
                 hoveredTop = y;
             }
-            rows.push(card(v, env, e));
-            y += cardHeight(e);
+            rows.push(card(v, env, e, archived === true));
+            y += cardHeight(env, e);
         }
+        listed += shown.length;
     }
 
-    group("catchup", I18n.T("section.catchup"), sec.needs);
-    group("working", I18n.T("section.working"), sec.working);
-    group("recent", I18n.T("section.recent"), sec.recent);
-    if (rows.length === 0) {
+    group("catchup", I18n.T("section.catchup"), sec.needs, false);
+    // Archived pending owners are separate from family ranking and shown right after Catch up.
+    group("archivedPending", I18n.T("section.archivedPending"), sec.archivedPending, true);
+    group("working", I18n.T("section.working"), sec.working, false);
+    group("recent", I18n.T("section.recent"), sec.recent, false);
+    if (listed === 0) {
         rows.push(ui.box(EMPTY, [ui.text(I18n.T(env.query !== "" ? "empty.filter" : "empty"), EMPTY_TEXT)]));
     }
+    rows.push(ui.row(HELP, [ui.text(I18n.T("inbox.hideHelp"), HELP_TEXT)]));
 
     // First in the tree, so Tab goes Filter, the list, the reply card, but drawn at the bottom.
     const search = ui.row(SEARCH, { pin: { left: 0, right: 0, bottom: 0 } }, [
@@ -683,7 +782,7 @@ function render(v, env) {
             // beside the list, whose press closes the popover), and the keyboard goes back to the
             // field that had it.
             onPress: v.Handler(function () {
-                env.keepFocus(typedField(env, h));
+                env.keepFocus(typedField(env, h), h && h.blocked);
             }),
             role: "group",
             focusable: false,
@@ -711,4 +810,8 @@ function render(v, env) {
 module.exports = {
     key: key,
     render: render,
+    // The controller's keyboard handler uses these to focus the review action when inline
+    // decisions are withheld: the Open session button is keyed REVIEW_KEY ("ans-open").
+    permissionNeedsReview: permissionNeedsReview,
+    REVIEW_KEY: REVIEW_KEY,
 };

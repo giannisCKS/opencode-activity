@@ -1,9 +1,11 @@
 #:schema .types/plugin.schema.json
 id = "inbox-pill"
 name = "Opencode Activity"
-version = "0.4.0"
+version = "0.5.0"
 contract = "1.15"
 description = "An inbox popover with a configurable button: catch up on sessions that need you, answer questions and permissions in place, and see what's working."
+# Development candidate declaration only: the host must approve server-write at runtime.
+capabilities = ["server-write"]
 
 # Whether the inbox button is hidden, toggled from the command palette.
 [[stores]]
