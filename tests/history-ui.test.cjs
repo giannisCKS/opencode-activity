@@ -701,11 +701,48 @@ test("the status select defaults to All statuses and a stale value reads as All"
     assert.equal(all(stale).filter(function (n) { return n.kind === "select"; })[0].props.value, "all");
 });
 
-test("the scope line is always drawn, so the all-projects/all-archive view is stated", function () {
-    for (const phase of ["ready", "loading", "error"]) {
-        const tree = viewModule.render(view(), envFor({ phase: phase }));
-        assert.equal(texts(tree).includes("history.scope"), true, phase);
+test("the scope caption is one short muted line, drawn once in every state", function () {
+    const catalog = JSON.parse(fs.readFileSync(path.join(PLUGIN, "locales", "en.json"), "utf8"));
+    const caption = catalog["history.note"];
+    assert.equal(typeof caption, "string");
+    assert.ok(caption.trim().length > 0);
+    assert.equal(/[\r\n]/.test(caption), false);
+    // 12pt sans averages well under 7pt per character: at the 648pt dialog content width the
+    // caption stays on one line with room to spare, and it wraps safely when the dialog narrows.
+    assert.ok(caption.length * 6.6 <= 648, "caption must fit one line at 648pt: " + caption.length);
+    const states = [
+        {},
+        { phase: "loading" },
+        { phase: "error", failed: "list" },
+        { stale: true },
+        { stale: true, refreshing: true },
+        { rows: [rowData("a")], query: "zzz" },
+    ];
+    for (const over of states) {
+        const tree = viewModule.render(view(), envFor(over));
+        const captions = all(tree).filter(function (n) { return n.kind === "text" && n.props.text === "history.note"; });
+        assert.equal(captions.length, 1, JSON.stringify(over));
+        const props = captions[0].props;
+        assert.equal(props.size, 12);
+        assert.equal(props.lineHeight, 16);
+        assert.equal(props.color, "text-faint");
+        assert.equal(props.wrap, true);
+        assert.equal(props.w, "full");
+        // The three old verbose blocks are gone, not merely hidden.
+        for (const obsolete of ["history.scope", "history.hideHelp", "history.recoveryHelp"]) {
+            assert.equal(texts(tree).includes(obsolete), false, obsolete + " " + JSON.stringify(over));
+        }
     }
+    // No stale snapshot leaves an empty notes column or spacer behind; stale adds its own row.
+    const fresh = viewModule.render(view(), envFor({}));
+    const freshHead = parentOf(fresh, parentOf(fresh, byKey(fresh, "session-history-search")));
+    assert.equal(freshHead.children.length, 3);
+    assert.equal(byKey(fresh, "session-history-stale"), undefined);
+    const stale = viewModule.render(view(), envFor({ stale: true }));
+    assert.ok(byKey(stale, "session-history-stale"));
+    assert.equal(texts(stale).includes("history.note"), true);
+    const staleHead = parentOf(stale, parentOf(stale, byKey(stale, "session-history-search")));
+    assert.equal(staleHead.children.length, 4);
 });
 
 test("the toolbar keeps search beside the project picker and aligns three equal native filters", function () {
@@ -2203,9 +2240,9 @@ test("rendered History rows show native Archive and Unarchive with separate acti
     assert.equal(archiveButton.props.label, "Archive Live work");
     assert.equal(unarchiveButton.props.text, "Unarchive");
     assert.equal(unarchiveButton.props.label, "Unarchive Archived work");
-    // Help names both native actions and keeps Hide/Mute in Desktop.
-    assert.equal(rendered.includes(catalog["history.hideHelp"]), true);
-    assert.equal(rendered.includes(catalog["history.recoveryHelp"]), true);
+    // One short caption names loaded-session search and keeps Archive separate from Desktop Hide.
+    assert.equal(rendered.includes(catalog["history.note"]), true);
+    assert.equal(rendered.filter(function (t) { return t === catalog["history.note"]; }).length, 1);
 
     // Keyboard and structure: rows keep arrow movement and Return; each action is a separate
     // sibling button reached by Tab, with no arrow keys of its own.
@@ -3311,7 +3348,7 @@ test("a stale snapshot says so without hiding rows or pretending to be complete"
     assert.equal(texts(fresh).includes("history.stale"), false);
 });
 
-test("History names All, Not archived and Archived clearly and draws the concise Hide/Mute help", function () {
+test("History names All, Not archived and Archived clearly and draws the one short caption", function () {
     const I18n = recordingI18n();
     const tree = viewModule.render(view(), envFor({ I18n: I18n, status: "active", rows: [rowData("a")] }));
     const select = byKey(tree, "session-history-status");
@@ -3324,12 +3361,14 @@ test("History names All, Not archived and Archived clearly and draws the concise
     assert.equal(select.props.value, "active");
     // The active filter is stated in the footer as well, so the narrowed list is never a surprise.
     assert.equal(I18n.said.find(function (c) { return c.key === "history.statusWindow"; }).args.status, "history.status.active");
-    // Hide/Mute help and recovery guidance are always present, in every phase.
+    // One short caption is always present, once, in every phase; the verbose help is gone.
     for (const phase of ["ready", "loading", "error"]) {
         const drawn = viewModule.render(view(), envFor({ phase: phase }));
-        assert.equal(texts(drawn).includes("history.hideHelp"), true, phase);
-        assert.equal(texts(drawn).includes("history.recoveryHelp"), true, phase);
-        assert.equal(texts(drawn).includes("history.scope"), true, phase);
+        const captions = all(drawn).filter(function (n) { return n.kind === "text" && n.props.text === "history.note"; });
+        assert.equal(captions.length, 1, phase);
+        assert.equal(texts(drawn).includes("history.hideHelp"), false, phase);
+        assert.equal(texts(drawn).includes("history.recoveryHelp"), false, phase);
+        assert.equal(texts(drawn).includes("history.scope"), false, phase);
     }
 });
 
@@ -3426,13 +3465,13 @@ test("the English catalog has the required plain recovery strings and no interpo
     assert.equal(catalog["history.unarchive"], "Unarchive");
     assert.equal(catalog["history.unarchive.label"], "Unarchive {{title}}");
     assert.match(catalog["inbox.hideHelp"], /Hide and Mute/);
-    assert.match(catalog["history.hideHelp"], /Hide and Mute/);
-    assert.match(catalog["history.hideHelp"], /Desktop/);
-    assert.match(catalog["history.hideHelp"], /Archive/);
-    assert.match(catalog["history.hideHelp"], /Unarchive/);
-    assert.match(catalog["history.recoveryHelp"], /Archive/);
-    assert.match(catalog["history.recoveryHelp"], /Unarchive/);
-    assert.match(catalog["history.recoveryHelp"], /Search sessions/);
+    // The header caption is one short line; the old verbose help keys are removed.
+    assert.match(catalog["history.note"], /Search covers loaded sessions/);
+    assert.match(catalog["history.note"], /Archive/);
+    assert.match(catalog["history.note"], /Desktop Hide/);
+    assert.equal(catalog["history.scope"], undefined);
+    assert.equal(catalog["history.hideHelp"], undefined);
+    assert.equal(catalog["history.recoveryHelp"], undefined);
     // An uncertain archive outcome is not reported as a definite failure.
     assert.match(catalog["history.archiveUnknown"], /confirm/i);
     assert.match(catalog["history.archiveUnknown"], /whether/);

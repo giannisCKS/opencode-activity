@@ -3,8 +3,8 @@
 // its visible rows, and a footer that says what is listed and offers Refresh and the next page.
 // Rows carry their archive state in words as well as by tone: Archived is distinct from Not
 // archived, and neither claims desktop visibility. The header's More… overflow reaches Archived
-// recovery without adding a primary tab, keeps concise Archive/Unarchive and Hide/Mute help, and
-// the footer marks refreshing and stale snapshots plainly.
+// recovery without adding a primary tab, one short muted caption explains loaded-session search
+// and Desktop Hide, and the footer marks refreshing and stale snapshots plainly.
 //
 // Every label comes from the catalog. A row's press opens that session; a confirmed active row's
 // own Archive button and an archived row's own Unarchive button, each a sibling of the row in an
@@ -66,8 +66,8 @@ const FOOT_INFO = Object.freeze({ gap: 2, grow: 1, shrink: true, minW: 0 });
 const FOOT_TEXT = Object.freeze({ size: 12, lineHeight: 16, color: "text-faint", wrap: true, w: "full" });
 const REFRESHING_TEXT = Object.freeze(Object.assign({}, FOOT_TEXT, { role: "status" }));
 const FOOT_ACTIONS = Object.freeze({ gap: 8, align: "center", shrink: false });
-// The compact help under the toolbar: the archive state is not desktop visibility.
-const NOTES = Object.freeze({ w: "full", direction: "col", gap: 2 });
+// The one compact caption under the toolbar: one muted line at the dialog width, wrapping safely
+// when narrower. The archive state is not desktop visibility.
 const HELP = Object.freeze({ size: 12, lineHeight: 16, color: "text-faint", wrap: true, w: "full" });
 const STALE = Object.freeze({ w: "full", direction: "row", align: "center", gap: 6, px: 8, py: 6, radius: 6, fill: "surface-2", border: "border-weak" });
 const STALE_TEXT = Object.freeze({ size: 12, lineHeight: 16, color: "text-weak", wrap: true, grow: 1, shrink: true, minW: 0, role: "status" });
@@ -568,18 +568,13 @@ function render(v, env) {
         ui.row(TOOLBAR_ROW, [search, projectFilter(v, env)]),
         ui.row(TOOLBAR_ROW, filters),
     ];
-    // Said once, plainly: the list covers every project and both archive states.
-    head.push(ui.text(I18n.T("history.scope"), HELP));
-    const notes = [];
+    // Said once, plainly, in one short muted caption: search covers the loaded sessions, and
+    // archive state is separate from Desktop Hide.
+    head.push(ui.text(I18n.T("history.note"), HELP));
     // A stale snapshot keeps its rows but says so, and never pretends to be current.
     if (env.stale === true) {
-        notes.push(ui.row(STALE, { key: "session-history-stale" }, [ui.text(I18n.T("history.stale"), STALE_TEXT)]));
+        head.push(ui.row(STALE, { key: "session-history-stale" }, [ui.text(I18n.T("history.stale"), STALE_TEXT)]));
     }
-    // Concise native help: archive state is not desktop visibility, Archive/Unarchive act on a
-    // row's own button, and archived recovery also lives in Desktop's own Search sessions.
-    notes.push(ui.text(I18n.T("history.hideHelp"), HELP));
-    notes.push(ui.text(I18n.T("history.recoveryHelp"), HELP));
-    head.push(ui.col(NOTES, notes));
 
     return ui.col(ROOT, [
         ui.col(HEAD, head),
